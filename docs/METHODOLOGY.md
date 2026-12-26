@@ -94,9 +94,10 @@
 
 ## 五、一手公开开源参考出处
 
-- **硬件瓶颈归因与 `ncu` 剖析**：NVIDIA Nsight Compute SOL 手册、`NVlabs/kda`
-- **多核不融合 vs 融合光速模型**：NVlabs / Stanford `SOLAR`（*Speed-of-Light Analysis for Runtime*）
+- **自动寻优代理主线与独立裁判**：NVIDIA `NVlabs/kda`（五层分工 + Isolated Judge）、`BBuf/KDA-Pilot`（`learnings.md` 失败经验判死库）
+- **微架构百科与硬件剖析**：MIT Han Lab `mit-han-lab/KernelWiki` & `mit-han-lab/ncu-report-skill`、NVIDIA `Nsight Compute (ncu)` SOL 手册 & `CompileIQ (ptxas ACF)`
+- **物理光速（SOL）与多核双光速模型**：NVIDIA + Stanford `SOLAR` / `SOL-ExecBench`（*Speed-of-Light Analysis for Runtime*）
 - **3D 通信-计算重叠上限**：Google DeepMind《*How to Scale Your Model*》
-- **带通信优化与硬件特性**：`FLUX`、`Triton-distributed` / `FlashComm`、DeepSeek `DeepEP`、NVIDIA PTX ISA（`multimem` / IBGDA / PDL）
-- **单卡算子开源 SOTA 基线**：`FlashAttention-3/4`、`SonicMoE`、`DeepGEMM`、`FlashInfer`、`QuACK`、`Liger-Kernel`、`CUTLASS` / `cuBLASLt`、`TensorRT-LLM`
-- **多路进化赛马与无状态清脑**：Meta `KernelEvolve`、Cognition `Kevin-32B`
+- **带通信优化与硬件特性**：ByteDance `FLUX`、`Triton-distributed` / `FlashComm`、DeepSeek `DeepEP`、NVIDIA PTX ISA（`multimem` / IBGDA / PDL）
+- **单卡算子开源 SOTA 基线**：Dao-AILab `FlashAttention-3/4` / `SonicMoE` / `QuACK`、DeepSeek `DeepGEMM`、`FlashInfer`、`Liger-Kernel`、`CUTLASS` / `cuBLASLt`、`TensorRT-LLM`
+- **多路进化赛马与无状态清脑**：Meta `KernelEvolve`、Stanford / Cognition `Kevin-32B`
