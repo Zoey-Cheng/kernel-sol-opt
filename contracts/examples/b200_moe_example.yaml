@@ -1,0 +1,16 @@
+id: b200_fp8_moe_prefill
+gpu: b200
+category: multi_kernel_serial
+roof_subtype: tc_moe
+precision: fp8
+gate_mode: forward_0ulp
+latency_floor_class: multistage
+forward_0ulp_constraints:
+  - "Fixed K-tile reduction order; no non-deterministic split-K atomics"
+  - "Canonical slot-ordered MoE combine"
+buckets:
+  - name: "M=32768 (prefill)"
+    flops: 1.02e12
+    bytes_fused: 1.10e9
+    bytes_unfused: 3.50e9
+    measured_us: 560.0

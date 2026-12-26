@@ -1,0 +1,184 @@
+# 跨架构硬件物理光速与分卡独立 SOTA 标尺（十进制 SI：1 TB/s = 1e12 B/s，1 TF/s = 1e12 FLOP/s）
+#
+# 口径约定：
+# 1. 100% = 芯片理论峰值（SOL 100%）；严禁跨卡共用一套停手百分比（H20/H100 占比显著高于 B200）。
+# 2. 纸面/历史 SOTA 仅作参考下界；到达停手线后必须触发三段式闭环：
+#    VERIFY_SOTA（联网核对当前卡型最新开源 SOTA，偏低就修正继续挖）
+#    -> PROBE_SOTA（确认正确后再多试 1 轮，>=1.5% 继续挖）
+#    -> STOP_SOTA（多试 1 轮挖不出更好才停手）。
+
+gpus:
+  b200:
+    arch: sm_100a
+    sm_count: 148
+    hbm_bw_tb_s: 8.0
+    hbm_bw_practical_tb_s: 7.0
+    bf16_tc_tflops: 2250.0
+    fp8_tc_tflops: 4500.0
+    fp32_simt_tflops: 69.3
+    l2_mb: 126.0
+    nvlink_uni_gb_s: 900.0
+    nvlink_practical_gb_s: 450.0
+    ib_uni_gb_s: 50.0
+    latency_floor_us:
+      simple: 2.5
+      multistage: 15.0
+      p2p_tp: 22.0
+      p2p_ep: 38.0
+    source: "NVIDIA B200 SM100 hardware spec & cold-L2 empirical calibration"
+
+  gb300:
+    arch: sm_103a
+    sm_count: 152
+    hbm_bw_tb_s: 8.0
+    hbm_bw_practical_tb_s: 7.0
+    bf16_tc_tflops: 2500.0
+    fp8_tc_tflops: 5000.0
+    fp32_simt_tflops: 71.2
+    l2_mb: 126.0
+    nvlink_uni_gb_s: 900.0
+    nvlink_practical_gb_s: 450.0
+    ib_uni_gb_s: 50.0
+    latency_floor_us:
+      simple: 2.0
+      multistage: 18.5
+      p2p_tp: 22.0
+      p2p_ep: 38.0
+    source: "NVIDIA GB300 SM103 hardware spec & 4xGB300 live calibration (2x SFU)"
+
+  h100_sxm:
+    arch: sm_90a
+    sm_count: 132
+    hbm_bw_tb_s: 3.35
+    hbm_bw_practical_tb_s: 3.02
+    bf16_tc_tflops: 989.0
+    bf16_tc_practical_tflops: 795.9
+    fp8_tc_tflops: 1979.0
+    fp8_tc_practical_tflops: 1777.6
+    fp32_simt_tflops: 67.0
+    fp32_simt_practical_tflops: 51.96
+    l2_mb: 52.4
+    nvlink_uni_gb_s: 450.0
+    nvlink_practical_gb_s: 320.0
+    ib_uni_gb_s: 50.0
+    latency_floor_us:
+      simple: 2.8
+      multistage: 16.0
+      p2p_tp: 24.0
+      p2p_ep: 42.0
+    source: "NVIDIA H100 80GB SXM5 SM90 hardware spec & STREAM/cuBLASLt/DeepGEMM calibration"
+
+  h20:
+    arch: sm_90a
+    sm_count: 78
+    hbm_bw_tb_s: 4.0
+    hbm_bw_practical_tb_s: 3.58
+    bf16_tc_tflops: 148.0
+    bf16_tc_practical_tflops: 141.5
+    fp8_tc_tflops: 296.0
+    fp8_tc_practical_tflops: 281.3
+    fp32_simt_tflops: 39.5
+    fp32_simt_practical_tflops: 30.3
+    l2_mb: 62.9
+    nvlink_uni_gb_s: 450.0
+    nvlink_practical_gb_s: 300.0
+    ib_uni_gb_s: 50.0
+    latency_floor_us:
+      simple: 3.0
+      multistage: 18.0
+      p2p_tp: 25.0
+      p2p_ep: 45.0
+    source: "NVIDIA H20 96GB SM90 hardware spec & STREAM/cuBLASLt/DeepGEMM calibration"
+
+# 通用回退阈值（优先查下方 per_gpu_stopping_thresholds）
+stopping_thresholds:
+  single_kernel:
+    hbm_bound_sol_pct: 75.0
+    tc_gemm_bf16_sol_pct: 70.0
+    tc_gemm_fp8_sol_pct: 62.0
+    tc_attn_sol_pct: 60.0
+    tc_moe_bf16_sol_pct: 50.0
+    tc_moe_fp8_sol_pct: 45.0
+    lm_head_sol_pct: 50.0
+    fp32_simt_sol_pct: 75.0
+  multi_kernel_serial:
+    default_fused_stop_pct: 65.0
+    by_subtype:
+      tc_moe_bf16: 56.0
+      tc_moe_fp8: 52.0
+      lm_head: 56.0
+    min_fusion_gain_pct_to_open: 12.0
+  comm_hybrid:
+    max_ratio_vs_ideal_overlap: 1.15
+  onchip_coupled:
+    require_ncu_stall_check: true
+
+# 分卡独立停手下界（严禁 4 张卡共用 B200 百分比！）
+per_gpu_stopping_thresholds:
+  b200:
+    hbm_bound_sol_pct: 75.0
+    tc_gemm_bf16_sol_pct: 70.0
+    tc_gemm_fp8_sol_pct: 62.0
+    tc_attn_d128_sol_pct: 65.0
+    tc_attn_d256_sol_pct: 58.0
+    tc_moe_bf16_sol_pct: 50.0
+    tc_moe_fp8_sol_pct: 45.0
+    lm_head_sol_pct: 50.0
+  gb300:
+    hbm_bound_sol_pct: 75.0
+    tc_gemm_bf16_sol_pct: 75.0
+    tc_gemm_fp8_sol_pct: 65.0
+    tc_attn_d128_sol_pct: 68.0
+    tc_attn_d256_sol_pct: 62.0
+    tc_moe_bf16_sol_pct: 52.0
+    tc_moe_fp8_sol_pct: 48.0
+    lm_head_sol_pct: 52.0
+  h100_sxm:
+    hbm_bound_sol_pct: 78.0
+    tc_gemm_bf16_sol_pct: 75.0
+    tc_gemm_fp8_sol_pct: 78.0
+    tc_attn_d128_sol_pct: 72.0
+    tc_attn_d256_sol_pct: 68.0
+    tc_moe_bf16_sol_pct: 60.0
+    tc_moe_fp8_sol_pct: 65.0
+    lm_head_sol_pct: 60.0
+  h20:
+    hbm_bound_sol_pct: 80.0
+    tc_gemm_bf16_sol_pct: 85.0
+    tc_gemm_fp8_sol_pct: 85.0
+    tc_attn_d128_sol_pct: 78.0
+    tc_attn_d256_sol_pct: 75.0
+    tc_moe_bf16_sol_pct: 75.0
+    tc_moe_fp8_sol_pct: 75.0
+    lm_head_sol_pct: 75.0
+
+# 分卡独立开源 SOTA 锚点（无公网逐算子精确值者诚实标注须同卡实测对拍）
+oss_sota_anchors:
+  b200_sm100:
+    bf16_gemm:        { lib: "cuBLASLt / CUTLASS (CUDA 13.0)", pct_of_peak: "75.7-84% (1,703-1,900 TF/s)", provenance: "NVIDIA B200 bench & cold-L2 calibration" }
+    fp8_gemm:         { lib: "DeepGEMM / cuBLASLt (UE8M0)",    pct_of_peak: "60-78% (2,700-3,500 TF/s)",   provenance: "SM100 empirical calibration" }
+    full_attn_d128:   { lib: "FlashAttention-4 (FA4, CuTeDSL)", pct_of_peak: "65-71.7% (peak 1,613 TF/s)",  provenance: "FA4 arXiv 2026 (0-ULP hardware ex2 adds 2-8% tax)" }
+    full_attn_d256:   { lib: "FlashAttention-4 / cuDNN 9.13",   pct_of_peak: "58-65% (1,385 TF/s)",         provenance: "SM100 32K empirical anchor" }
+    bf16_moe_prefill: { lib: "SonicMoE (QuACK/CUTLASS)",        pct_of_peak: "+54% fwd / +35% bwd vs DeepGEMM (measure same shape)", provenance: "Dao-AILab SonicMoE 2025/2026" }
+    fp8_moe_prefill:  { lib: "DeepGEMM / TRT-LLM",              pct_of_peak: "40-56% (fused order-preserving can push 65%+)", provenance: "SM100 empirical anchor" }
+    moe_decode:       { lib: "TRT-LLM BlockMajorK",             pct_of_peak: "83-89.5% HBM (7.16 TB/s)",    provenance: "B200 decode calibration" }
+    lm_head:          { lib: "Liger / QuACK fused CE",          pct_of_peak: "48-56% TC / ~80% fused SOL",  provenance: "SM100 empirical anchor" }
+  gb300_sm103:
+    note: "Public per-op TFLOP/s tables on GB300 are scarce; calibrate on-device against cuBLASLt/DeepGEMM/FA4/SonicMoE/FlashInfer SM103."
+    bf16_gemm:        { lib: "cuBLASLt (on-device calibration)", pct_of_peak: "82.6% (2,066 TF/s @ 32K)",   provenance: "GB300 live calibration" }
+    full_attn:        { lib: "FA4 / FlashInfer SM103",           pct_of_peak: "Higher % than B200 due to 2x SFU; measure same shape", provenance: "FlashInfer SM103 + on-device bench" }
+    moe_prefill:      { lib: "SonicMoE / DeepGEMM SM103",        pct_of_peak: "Measure same shape on GB300", provenance: "SonicMoE paper + on-device bench" }
+  h100_sm90:
+    bf16_gemm:        { lib: "cuBLASLt (on-device calibration)", pct_of_peak: "80.5% (795.9 TF/s @ 16K)",   provenance: "H100 SXM5 live calibration" }
+    fp8_gemm:         { lib: "DeepGEMM",                         pct_of_peak: "Public ~78%(1,550 TF/s) / 16K calibration 89.8%(1,778 TF/s)", provenance: "DeepGEMM public audit & H100 live bench" }
+    full_attn_bf16:   { lib: "FlashAttention-3 (FA3)",           pct_of_peak: "75-85% (740-840 TF/s)",      provenance: "FA3 arXiv/OpenReview" }
+    full_attn_fp8:    { lib: "FlashAttention-3 (FA3 FP8)",       pct_of_peak: "61-66% (1.2-1.3 PFLOP/s)",   provenance: "FA3 arXiv/OpenReview" }
+    moe_prefill:      { lib: "SonicMoE / DeepGEMM",              pct_of_peak: "SonicMoE +43% fwd over DeepGEMM (measure same shape)", provenance: "SonicMoE paper" }
+    ep_comm:          { lib: "DeepEP (H100 NVLink/IB)",          pct_of_peak: "Intra-node NVL 75-80+ GB/s/dir; RDMA 24-29 GB/s", provenance: "DeepSeek DeepEP public bench" }
+    hbm_stream:       { lib: "STREAM Triad",                     pct_of_peak: "90.2% (3.02 TB/s)",          provenance: "H100 SXM5 live calibration" }
+  h20_sm90:
+    note: "Public per-op TFLOP/s benchmarks on H20 are sparse; low ridge point (37 FLOP/B) means compute saturates easily. Always verify on-device."
+    bf16_gemm:        { lib: "cuBLASLt (on-device calibration)", pct_of_peak: "95.6% (141.5 TF/s @ 16K)",   provenance: "H20 96GB live calibration" }
+    fp8_gemm:         { lib: "DeepGEMM (on-device calibration)", pct_of_peak: "95.0% (281.3 TF/s @ 16K)",   provenance: "H20 96GB live calibration" }
+    hbm_stream:       { lib: "STREAM Triad",                     pct_of_peak: "89.6% (3.58 TB/s)",          provenance: "H20 96GB live calibration" }
+    attn_and_moe:     { lib: "FA3 / FlashMLA / DeepGEMM",        pct_of_peak: "Verify same shape on H20",   provenance: "On-device calibration required" }

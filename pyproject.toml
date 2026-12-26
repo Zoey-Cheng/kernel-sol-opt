@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kernel-sol-opt"
+version = "0.1.0"
+description = "Hardware-grounded SOL Roofline optimization, 2D/3D trend visualization, and multi-agent closed-loop verification harness for GPU kernels."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+sol-calc = "kernel_sol_opt.sol_calc:main"
+roofline-judge = "kernel_sol_opt.roofline_judge:main"
+sol-gate = "kernel_sol_opt.gate_runner:main"
+sol-board = "kernel_sol_opt.live_board:main"
+sol-audit = "kernel_sol_opt.supervisor_audit:main"
+
+[tool.setuptools.packages.find]
+include = ["kernel_sol_opt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
