@@ -518,3 +518,65 @@ def test_post_win_dead_ends_unblocked_on_signoff_replay_round(tmp_path: Path) ->
     assert s20["exit_code"] == 0
     assert s20["items"][0]["status"] == "DONE_WALL"
     assert set(s20["items"][0]["distinct_hypotheses"]) == {"h_r18_fail", "h_r19_fail"}
+
+
+def test_chronological_stalled_hyps_and_flat_dead_end_fields(tmp_path: Path) -> None:
+    prof = _mk_prof(tmp_path, "nsys_flat.sqlite")
+    prof["tool"] = "nsys"
+    wcfg = {
+        "tag": "w3d_chrono",
+        "gpus": ["gb300"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "ep8_nvl72",
+                "name": "EP8 NVL72",
+                "category": "comm_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "comm_mode": "ce_sharp",
+                "gpus": ["gb300"],
+                "priority": "P0",
+                "e2e_share": 0.32,
+            }
+        ],
+    }
+    # Old undated dead-end with hi=+2.58% + a flat-layout dead-end + new R10 failed attempt in history:
+    # R10 & newer flat dead-end must win the tail slice [-2:] instead of being shadowed by old undated hi=+2.58%!
+    de = tmp_path / "dead_ends.jsonl"
+    de.write_text(
+        "\n".join(
+            [
+                json.dumps({"target_id": "ep8_nvl72", "gpu": "gb300", "floor_revision": 1, "hypothesis_id": "h_old_undated_hi", "vs_prev_ci": {"lo": 0.99, "hi": 1.0258}, "profiler_artifact": prof}),
+                json.dumps({"target_id": "ep8_nvl72", "gpu": "gb300", "floor_revision": 1, "round": 10, "hypothesis_id": "h_flat_de", "vs_prev_ci": {"lo": 0.96, "hi": 1.003}, "tool": "nsys", "artifact_path": prof["path"], "artifact_sha256": prof["sha256"]}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r10 = {
+        "gpu": "gb300",
+        "round": 10,
+        "items": [
+            {
+                "id": "ep8_nvl72",
+                "comm_link": "nvlink",
+                "comm_bytes": 64e6,
+                "t_local_us": 4500.0,
+                "t_local_theo_us": 4000.0,
+                "lat_base_us": 5600.0,
+                "lat_cur_us": 4900.0,
+                "vs_base_ci": {"lo": 1.12, "hi": 1.16},
+                "vs_prev_ci": {"lo": 0.99, "hi": 1.0044},
+                "hypothesis_id": "h_r10_fail",
+                "profiler_artifact": prof,
+                "judge_signoff_path": _mk_judge_signoff(tmp_path, "ep8_nvl72"),
+            }
+        ],
+    }
+    p10 = tmp_path / "r10.json"
+    p10.write_text(json.dumps(r10), encoding="utf-8")
+    s10 = judge_round(r10, p10, wcfg, tmp_path / "out_chrono", dead_ends_path=de, strict=True)
+    assert s10["exit_code"] == 0
+    assert s10["items"][0]["status"] == "DONE_WALL"
+    assert set(s10["items"][0]["distinct_hypotheses"]) == {"h_flat_de", "h_r10_fail"}

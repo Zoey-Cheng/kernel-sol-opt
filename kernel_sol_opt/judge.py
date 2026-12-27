@@ -28,6 +28,14 @@ _VALID_PROF_TOOLS = ("ncu", "nsys", "nsight")
 
 def _extract_profiler_evidence(item: dict[str, Any], strict: bool = True) -> tuple[bool, str, str, str | None]:
     art = item.get("profiler_artifact")
+    if not isinstance(art, dict) and item.get("artifact_path"):
+        # Support flat dead_ends.jsonl layout (`tool` + `artifact_path` + optional `artifact_sha256`) with identical fail-closed SHA check
+        art = {
+            "tool": item.get("tool") or item.get("profiler_tool") or "",
+            "path": item.get("artifact_path"),
+            "sha256": item.get("artifact_sha256") or item.get("sha256") or "",
+            "summary": item.get("summary") or "",
+        }
     if isinstance(art, dict):
         tool = str(art.get("tool", "")).strip().lower()
         path_s = str(art.get("path", "")).strip()
@@ -190,7 +198,7 @@ def _compute_history_stalled(
             if gain_ub >= wall_delta_pct and not unchanged_replay:
                 last_win_round = max(last_win_round, e_round)
                 latest_is_real_win = True
-            if hyp:
+            if hyp and not unchanged_replay:
                 hist_attempts.append((hyp, gain_ub, e_round))
         if lat > 0:
             prev_lat = lat
@@ -205,37 +213,45 @@ def _compute_history_stalled(
     if latest_is_real_win and len(post_win_dead_ends) < min_distinct_hyps:
         return False, []
 
-    seen: set[str] = set()
-    stalled_hyps: list[tuple[str, float]] = []
-    # Only count history attempts at or after the last winning round that did not break through
-    for hyp, gain_ub, e_round in hist_attempts:
-        if e_round <= last_win_round and gain_ub >= wall_delta_pct:
-            continue
-        if e_round < last_win_round:
-            continue
-        if hyp not in seen:
-            seen.add(hyp)
-            stalled_hyps.append((hyp, gain_ub))
+    # Merge eligible history attempts and dead-ends in chronological order so undated
+    # historical dead-ends never shadow newer post-win attempts in `[-min_distinct_hyps:]`.
+    by_hyp: dict[str, tuple[int, int, float]] = {}
+    seq = 0
 
     for de in dead_ends:
         hyp = str(de["hypothesis_id"])
         de_round = de.get("round")
         if de_round is not None and int(de_round) <= last_win_round:
             continue
-        if hyp not in seen:
-            seen.add(hyp)
-            stalled_hyps.append((hyp, float(de["gain_ub"])))
+        sort_r = int(de_round) if de_round is not None else 0
+        seq += 1
+        prev = by_hyp.get(hyp)
+        if prev is None or sort_r >= prev[0]:
+            by_hyp[hyp] = (sort_r, seq, float(de["gain_ub"]))
+
+    for hyp, gain_ub, e_round in hist_attempts:
+        if e_round <= last_win_round and gain_ub >= wall_delta_pct:
+            continue
+        if e_round < last_win_round:
+            continue
+        seq += 1
+        prev = by_hyp.get(hyp)
+        if prev is None or e_round >= prev[0]:
+            by_hyp[hyp] = (e_round, seq, gain_ub)
 
     if allow_self_reported:
         for hrec in item.get("hypothesis_history", []):
             hyp = str(hrec.get("hypothesis_id") or "").strip()
-            if not hyp or hyp in seen:
+            if not hyp or hyp in by_hyp:
                 continue
             _, prev_hi = _read_ci(hrec.get("vs_prev_ci"), hrec.get("prev_ci_lo"), hrec.get("prev_ci_hi"))
             g = (prev_hi - 1.0) * 100.0 if prev_hi is not None else hrec.get("gain_ub_pct")
             if g is not None:
-                seen.add(hyp)
-                stalled_hyps.append((hyp, float(g)))
+                seq += 1
+                by_hyp[hyp] = (0, seq, float(g))
+
+    ordered = sorted(((r, s, h, g) for h, (r, s, g) in by_hyp.items()), key=lambda t: (t[0], t[1]))
+    stalled_hyps: list[tuple[str, float]] = [(h, g) for _, _, h, g in ordered]
 
     if len(stalled_hyps) < min_distinct_hyps:
         return False, [h for h, _ in stalled_hyps]
@@ -629,6 +645,7 @@ def judge_round(
             "window_tag": window_tag,
             "input_path": str(Path(input_path).resolve()),
             "missing_targets": missing_active,
+            "hint": "Include every ACTIVE/REOPEN target for this GPU in 'items' (unchanged targets can be passed with route_accepted=false).",
             "items": [],
         }
 
