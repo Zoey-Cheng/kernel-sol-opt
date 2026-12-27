@@ -20,8 +20,10 @@
 1. Verify `project.real_data_manifest` exists and passes `kso gate --config kso.yaml --level L0_STATIC --dry-run`.
 2. Complete any `R0_PENDING` targets and promote them via `kso override r0-ready --config kso.yaml --window <tag> --session <id> --target <id>`.
 3. Measure Round 0 real-data baseline latencies (`lat_base_us`) and raw `flops` / `bytes_fused` / `comm_bytes` on the target GPU.
+   - **Same-fixture OSS SOTA**: Where an external industry library exists (`DeepGEMM`, `cuDNN`, `cuBLAS`, `FlashMLA`, `FA3/FA4`, `FLA`, `QuACK`, `NCCL`), benchmark it on the same fixture in S1 (even if non-0-ULP) and record `oss_sota: {lib, lat_us, preserves_0ulp}`. Never substitute internal R0 baselines or placeholder ratios.
    - **2D roof**: calibrated `practical_*` ceiling (STREAM / cuBLASLt / DeepGEMM) defines `100%` for `DONE_SOL` (`>=92%`); theoretical chip peak defines `FLOOR_INVALIDATED` (`>100.5%`, excluding launch floor `t_floor`).
    - **3D roof**: `max(t_floor, t_local_prac, t_comm_prac)` defines `1.00x` for `DONE_SOL` (`<=1.03x` CE/SHARP, `<=1.05x` SM-only); theoretical peak (`nvlink_uni_gb_s` / `ib_uni_gb_s`) or explicit `t_floor_empirical_us` defines `FLOOR_INVALIDATED` (`<0.995x`).
+   - **Accounting basis changes**: Whenever FLOP/byte/baseline/floor definitions change mid-campaign, report all items under the new authoritative basis so `state.py` resets stale `best_*` via `metric_basis_sig`.
 
 ## S2 · Iterative 2D / 3D Target Clearing (`Cleared X/N`)
 

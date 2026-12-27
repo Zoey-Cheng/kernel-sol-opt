@@ -439,7 +439,26 @@ def sync_round_to_state(
             rec["budget_used_rounds"] = int(rec.get("budget_used_rounds", 0)) + 1
 
         sp_val = float(it.get("speedup", 1.0))
-        if jstat != "REGRESSION" and sp_val >= float(rec.get("best_speedup", 1.0)):
+        basis_sig = it.get("metric_basis_sig")
+        prev_sig = rec.get("metric_basis_sig")
+        basis_changed = bool(basis_sig and prev_sig and basis_sig != prev_sig)
+        if basis_sig:
+            rec["metric_basis_sig"] = basis_sig
+
+        # Always persist authoritative latest round measurements to prevent cross-basis staleness
+        rec["latest_speedup"] = sp_val
+        rec["latest_lat_base_us"] = it.get("lat_base_us")
+        rec["latest_lat_cur_us"] = it.get("lat_cur_us")
+        rec["latest_ai"] = it.get("ai")
+        rec["latest_tf"] = it.get("tf")
+        if it.get("sol_practical_pct") is not None:
+            rec["latest_sol_practical_pct"] = it["sol_practical_pct"]
+        if it.get("sol_theo_pct") is not None:
+            rec["latest_sol_theo_pct"] = it["sol_theo_pct"]
+        if it.get("ratio_vs_practical_overlap") is not None:
+            rec["latest_ratio"] = it["ratio_vs_practical_overlap"]
+
+        if jstat != "REGRESSION" and (basis_changed or sp_val >= float(rec.get("best_speedup", 1.0))):
             rec["best_speedup"] = sp_val
             if it.get("sol_practical_pct") is not None:
                 rec["best_sol_practical_pct"] = it["sol_practical_pct"]

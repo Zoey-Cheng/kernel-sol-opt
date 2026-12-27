@@ -353,6 +353,19 @@ def evaluate_item(
             )
 
     derived_ai, derived_tf = _derive_ai_tf(item)
+    oss_ratio, sota_meta, sota_warns, sota_invalid = _validate_oss_sota(item, lat_base, lat_cur)
+    acct_warns: list[str] = []
+    if cat == "comm_3d":
+        flops_raw = float(item.get("flops", 0.0) or 0.0)
+        t_loc_raw = float(item.get("t_local_us", 0.0) or 0.0)
+        if flops_raw > 0.0 and t_loc_raw > 0.0:
+            peak_tf = float(gpu_spec.get("fp8_tc_tflops", gpu_spec.get("bf16_tc_tflops", 2000.0)))
+            min_math_us = flops_raw / (peak_tf * 1e6)
+            if min_math_us > t_loc_raw * 20.0:
+                acct_warns.append(
+                    f"comm_3d flops={flops_raw:.3g} implies >={min_math_us:.1f}us math (>20x t_local_us={t_loc_raw:.1f}us); verify FLOPs scale."
+                )
+
     common_meta: dict[str, Any] = {
         "speedup": round(speedup, 4),
         "lat_base_us": lat_base,
@@ -366,11 +379,17 @@ def evaluate_item(
         "vs_base_ci": {"lo": base_lo, "hi": base_hi} if base_hi is not None else None,
         "vs_prev_ci": {"lo": prev_lo, "hi": prev_hi} if prev_hi is not None else None,
         "floor_revision": floor_rev,
+        "metric_basis_sig": _metric_basis_sig(item, lat_base),
         "hypothesis_id": item.get("hypothesis_id"),
         "route_accepted": bool(item.get("route_accepted", False)),
         "priority": priority,
         "e2e_share": e2e_share,
+        **sota_meta,
     }
+    if sota_warns:
+        common_meta["sota_warnings"] = sota_warns
+    if acct_warns:
+        common_meta["accounting_warnings"] = acct_warns
 
     # 1. TOP INTERCEPT: FLOOR_INVALIDATED (EXIT=4) [F5, B4]
     floor_2d_lim = float(thresholds.get("floor_invalidated_2d_theo_pct", 100.5))
@@ -458,10 +477,11 @@ def evaluate_item(
     # 4. 2D evaluation (practical_* hardware ceiling + SOTA floor)
     phys_prac_line = float(item.get("physical_sol_practical_pct", thresholds.get("physical_sol_practical_pct", 92.0)))
     lat_max_ratio = float(thresholds.get("small_m_latency_max_ratio", 1.15))
-    oss_ratio = item.get("ratio_vs_oss_sota")
     max_tax = 1.05 if track == "forward_0ulp" else 1.00
     sota_required = bool(item.get("sota_required", False))
-    if oss_ratio is None:
+    if sota_invalid:
+        oss_ok = False
+    elif oss_ratio is None:
         oss_ok = not sota_required
     else:
         oss_ok = float(oss_ratio) <= max_tax
@@ -502,8 +522,81 @@ def evaluate_item(
         }
 
     gap = max(0.0, phys_prac_line - sol_prac)
-    extra = "" if oss_ok else (" & missing required ratio_vs_oss_sota" if oss_ratio is None else f" & slower than SOTA ({float(oss_ratio):.2f}x > {max_tax:.2f}x)")
+    extra = (
+        ""
+        if oss_ok
+        else (
+            f" & invalid SOTA provenance ({'; '.join(sota_warns)})"
+            if sota_invalid
+            else (" & missing required ratio_vs_oss_sota" if oss_ratio is None else f" & slower than SOTA ({float(oss_ratio):.2f}x > {max_tax:.2f}x)")
+        )
+    )
     return _budget_or_continue(item, priority, has_prof, prof_tool, f"Practical SOL {sol_prac:.1f}%, {gap:.1f}% below {phys_prac_line:.0f}% roof{extra}", common_meta)
+
+
+_FORBIDDEN_SOTA_LIBS = {
+    "placeholder", "todo", "tbd", "none", "null", "r0", "baseline", "self",
+    "repo", "internal", "triton_old", "old_triton", "old", "orig", "original",
+}
+
+
+def _validate_oss_sota(
+    item: dict[str, Any], lat_base: float, lat_cur: float
+) -> tuple[float | None, dict[str, Any], list[str], bool]:
+    """Validate OSS SOTA benchmark provenance. Non-0-ULP industry libs count as valid SOTA."""
+    warns: list[str] = []
+    sota_obj = item.get("oss_sota") if isinstance(item.get("oss_sota"), dict) else {}
+    lib = str(sota_obj.get("lib") or item.get("oss_sota_lib") or "").strip()
+    sota_us_raw = sota_obj.get("lat_us") if sota_obj.get("lat_us") is not None else item.get("oss_sota_us")
+    sota_us = float(sota_us_raw) if sota_us_raw is not None and float(sota_us_raw) > 0 else None
+    sota_0ulp = sota_obj.get("preserves_0ulp") if "preserves_0ulp" in sota_obj else item.get("oss_sota_0ulp")
+
+    ratio = item.get("ratio_vs_oss_sota")
+    if ratio is None and sota_us is not None and lat_cur > 0:
+        ratio = round(lat_cur / sota_us, 4)
+    ratio_f = float(ratio) if ratio is not None else None
+
+    invalid = False
+    if lib and lib.lower() in _FORBIDDEN_SOTA_LIBS:
+        warns.append(f"oss_sota_lib='{lib}' is a placeholder/self-baseline, not an external SOTA library.")
+        invalid = True
+    if sota_us is not None and lat_base > 0 and abs(sota_us - lat_base) / max(lat_base, 1e-9) < 0.005 and not lib:
+        warns.append("oss_sota_us matches lat_base_us without external oss_sota_lib; refusing self-baseline as SOTA.")
+        invalid = True
+    if ratio_f is not None and not lib and sota_us is None:
+        warns.append("Bare ratio_vs_oss_sota without oss_sota_lib/oss_sota_us provenance (possible placeholder).")
+        if item.get("sota_require_provenance", False):
+            invalid = True
+
+    meta = {
+        "ratio_vs_oss_sota": round(ratio_f, 4) if ratio_f is not None else None,
+        "oss_sota_lib": lib or None,
+        "oss_sota_us": round(sota_us, 3) if sota_us is not None else None,
+        "oss_sota_0ulp": bool(sota_0ulp) if sota_0ulp is not None else None,
+    }
+    return ratio_f, meta, warns, invalid
+
+
+def _metric_basis_sig(item: dict[str, Any], lat_base: float) -> str:
+    """Fingerprint accounting basis so state resets stale best_* on metric/floor changes."""
+    def _fmt(v: Any) -> str:
+        if v is None:
+            return "-"
+        try:
+            f = float(v)
+            return f"{f:.4g}" if f != 0.0 else "0"
+        except Exception:
+            return str(v)
+
+    return "|".join(
+        [
+            _fmt(item.get("flops")),
+            _fmt(item.get("bytes_fused", item.get("bytes"))),
+            _fmt(lat_base),
+            _fmt(item.get("t_local_us")),
+            _fmt(item.get("t_comm_us")),
+        ]
+    )
 
 
 def _derive_ai_tf(item: dict[str, Any], lat_override_us: float | None = None) -> tuple[float | None, float | None]:

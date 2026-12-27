@@ -580,3 +580,202 @@ def test_chronological_stalled_hyps_and_flat_dead_end_fields(tmp_path: Path) -> 
     assert s10["exit_code"] == 0
     assert s10["items"][0]["status"] == "DONE_WALL"
     assert set(s10["items"][0]["distinct_hypotheses"]) == {"h_flat_de", "h_r10_fail"}
+
+
+def test_sota_provenance_validation_and_3d_flops_warning(tmp_path: Path) -> None:
+    prof = _mk_prof(tmp_path, "ncu_sota.rep")
+    wcfg = {
+        "tag": "w2d_sota",
+        "gpus": ["gb300"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "gdn_fwd",
+                "name": "GDN Fwd",
+                "category": "onchip_coupled",
+                "precision": "bf16",
+                "track": "forward_0ulp",
+                "gpus": ["gb300"],
+                "priority": "P0",
+                "e2e_share": 0.16,
+            }
+        ],
+    }
+    # Placeholder / self-baseline SOTA must be rejected even if numeric ratio <= 1.05
+    r_bad = {
+        "gpu": "gb300",
+        "round": 1,
+        "items": [
+            {
+                "id": "gdn_fwd",
+                "flops": 2.0e12,
+                "bytes_fused": 1.0e9,
+                "lat_base_us": 1200.0,
+                "lat_cur_us": 1000.0,
+                "ratio_vs_oss_sota": 0.90,
+                "oss_sota_lib": "placeholder",
+                "sota_required": True,
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p_bad = tmp_path / "r_bad.json"
+    p_bad.write_text(json.dumps(r_bad), encoding="utf-8")
+    s_bad = judge_round(r_bad, p_bad, wcfg, tmp_path / "out_bad", strict=True)
+    it_bad = s_bad["items"][0]
+    assert it_bad["status"] == "OPEN"
+    assert "invalid SOTA provenance" in it_bad["reason"]
+    assert it_bad.get("sota_warnings")
+
+    # Non-0-ULP real industry SOTA (e.g., FLA 0.5.2) with explicit lib + lat_us passes cleanly
+    r_ok = {
+        "gpu": "gb300",
+        "round": 2,
+        "items": [
+            {
+                "id": "gdn_fwd",
+                "flops": 2.0e12,
+                "bytes_fused": 1.0e9,
+                "lat_base_us": 1200.0,
+                "lat_cur_us": 1000.0,
+                "oss_sota": {"lib": "fla-0.5.2", "lat_us": 1750.4, "preserves_0ulp": False},
+                "sota_required": True,
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p_ok = tmp_path / "r_ok.json"
+    p_ok.write_text(json.dumps(r_ok), encoding="utf-8")
+    s_ok = judge_round(r_ok, p_ok, wcfg, tmp_path / "out_ok", strict=True)
+    it_ok = s_ok["items"][0]
+    assert it_ok["oss_sota_lib"] == "fla-0.5.2"
+    assert it_ok["oss_sota_0ulp"] is False
+    assert it_ok["ratio_vs_oss_sota"] == pytest.approx(1000.0 / 1750.4, rel=1e-3)
+    assert not it_ok.get("sota_warnings")
+
+    # 3D comm_3d with 1000x inflated flops vs t_local_us emits accounting_warnings
+    prof3 = _mk_prof(tmp_path, "nsys_scale.sqlite")
+    prof3["tool"] = "nsys"
+    wcfg3 = {
+        "tag": "w3d_scale",
+        "gpus": ["gb300"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "ep4",
+                "name": "EP4",
+                "category": "comm_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "comm_mode": "ce_sharp",
+                "gpus": ["gb300"],
+                "priority": "P0",
+                "e2e_share": 0.2,
+            }
+        ],
+    }
+    r3 = {
+        "gpu": "gb300",
+        "round": 1,
+        "items": [
+            {
+                "id": "ep4",
+                "flops": 3.22e15,
+                "t_local_us": 2652.8,
+                "t_comm_us": 1357.9,
+                "lat_base_us": 4180.0,
+                "lat_cur_us": 3841.2,
+                "profiler_artifact": prof3,
+            }
+        ],
+    }
+    p3 = tmp_path / "r3_scale.json"
+    p3.write_text(json.dumps(r3), encoding="utf-8")
+    s3 = judge_round(r3, p3, wcfg3, tmp_path / "out_3d_scale", strict=True)
+    assert s3["items"][0].get("accounting_warnings")
+
+
+def test_state_resets_best_on_metric_basis_change(tmp_path: Path) -> None:
+    from kernel_sol_opt.state import init_window_state, sync_round_to_state
+
+    cfg = {
+        "_config_path": str(tmp_path / "kso.yaml"),
+        "_config_dir": str(tmp_path),
+        "project": {"name": "demo", "source_paths": ["src/"], "real_data_manifest": str(tmp_path / "m.json")},
+        "paths": {"runs_dir": str(tmp_path / "runs")},
+        "windows": [
+            {
+                "tag": "w_basis",
+                "worktree": str(tmp_path),
+                "state_file": str(tmp_path / "runs" / "state_w_basis.json"),
+                "gpus": ["b200"],
+                "targets": [
+                    {
+                        "id": "glm5_mla",
+                        "name": "GLM5 MLA",
+                        "category": "onchip_coupled",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        "gpus": ["b200"],
+                        "priority": "P0",
+                        "e2e_share": 0.2,
+                    }
+                ],
+            }
+        ],
+    }
+    (tmp_path / "m.json").write_text("{}", encoding="utf-8")
+    init_window_state(cfg, "w_basis", "sess-1")
+    s_old = {
+        "gpu": "b200",
+        "round": 4,
+        "verdict": "CONTINUE",
+        "input_path": str(tmp_path / "r4.json"),
+        "summary_path": str(tmp_path / "s4.json"),
+        "items": [
+            {
+                "id": "glm5_mla",
+                "status": "OPEN",
+                "speedup": 1.45,
+                "sol_practical_pct": 57.86,
+                "sol_theo_pct": 47.5,
+                "lat_base_us": 1530.0,
+                "lat_cur_us": 1055.0,
+                "ai": 1904.5,
+                "tf": 1070.4,
+                "metric_basis_sig": "1.168e+12|6.134e+08|1530|-|-",
+                "trajectory": [{"label": "R1", "sol_practical_pct": 57.86, "ai": 1904.5, "tf": 1070.4}],
+            }
+        ],
+    }
+    sync_round_to_state(cfg, "w_basis", "sess-1", s_old)
+    # Later round fixes accounting basis to E2E (higher FLOPs + bytes, lower speedup 1.34 & 53.8% SOL):
+    # state MUST reset best_* to the new authoritative basis instead of keeping stale R4 57.86%!
+    s_new = {
+        "gpu": "b200",
+        "round": 9,
+        "verdict": "CONTINUE",
+        "input_path": str(tmp_path / "r9.json"),
+        "summary_path": str(tmp_path / "s9.json"),
+        "items": [
+            {
+                "id": "glm5_mla",
+                "status": "OPEN",
+                "speedup": 1.34,
+                "sol_practical_pct": 53.8,
+                "sol_theo_pct": 44.2,
+                "lat_base_us": 1844.6,
+                "lat_cur_us": 1380.3,
+                "ai": 2115.8,
+                "tf": 995.8,
+                "metric_basis_sig": "1.374e+12|6.496e+08|1845|-|-",
+                "trajectory": [{"label": "R9", "sol_practical_pct": 53.8, "ai": 2115.8, "tf": 995.8}],
+            }
+        ],
+    }
+    st = sync_round_to_state(cfg, "w_basis", "sess-1", s_new)
+    rec = st["target_matrix"]["glm5_mla::b200"]
+    assert rec["best_speedup"] == pytest.approx(1.34)
+    assert rec["best_sol_practical_pct"] == pytest.approx(53.8)
+    assert rec["latest_sol_practical_pct"] == pytest.approx(53.8)
+    assert rec["latest_ai"] == pytest.approx(2115.8)

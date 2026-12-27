@@ -8,6 +8,8 @@
 | `backward_tol` | Numerical tolerance (`allclose` + `cosine >= 0.9999`) | `ratio_vs_oss_sota <= 1.00` (must match or beat SOTA) |
 
 - **SOTA is a floor, never a stop line**: Falling below SOTA blocks `DONE_SOL`. Beating SOTA still returns `EXIT=2` until a target clears one of the 3 exits below.
+- **SOTA Provenance (Non-0-ULP Industry Libraries Included)**: Any external industry SOTA library (`DeepGEMM`, `cuDNN`, `cuBLAS`, `FlashMLA`, `FA3/FA4`, `FLA`, `QuACK`, `NCCL`) benchmarked on the same fixture counts as valid SOTA even if `preserves_0ulp: false` (mark `preserves_0ulp` explicitly so the 0-ULP tax or speedup is transparent). Never submit placeholder ratios (`0.90`/`0.88`) or repo-internal R0/Triton baselines as `ratio_vs_oss_sota`; leave `null` when no equivalent external library exists or when not yet benchmarked.
+- **Two-Layer SOL Integrity**: Always plot and report against the fixed chip Roofline SOL (theoretical + calibrated practical ceiling) as `100%`. Never normalize an operator-specific local wall (e.g., L2 wall or un-fused multi-kernel ceiling) to `100%`, and never fabricate local wall percentages without an explicit profiler-backed formula.
 
 ## 1 Intercept + 3 Exits (Fail-Closed in `kernel_sol_opt/judge.py`)
 

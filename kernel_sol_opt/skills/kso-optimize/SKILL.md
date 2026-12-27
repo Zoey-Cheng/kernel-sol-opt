@@ -11,8 +11,8 @@ Orchestrate multi-window GPU kernel optimization through one single-source confi
 
 1. **Confirm GPUs before reserving**: Scan model/arch/TP/EP configs first, list 2D vs 3D targets and required GPU counts, and get human approval on max GPUs and parallel vs serial order before allocating cluster holds.
 2. **Real data only**: Every accuracy check and timing run must reference `project.real_data_manifest` (verified on disk via SHA-256). Never use or fall back to synthetic/random tensors.
-3. **Accuracy tracks**: `forward_0ulp` targets require bitwise `diff_bits == 0` (`<=1.05x` OSS SOTA tax max). `backward_tol` targets relax `0-ULP` and must match or beat OSS SOTA (`<=1.00x`).
-4. **SOTA is a floor, never a stop line**: Beating open-source SOTA never stops optimization. Only `kso round` exit `0` (`Cleared N/N`) + valid `L0-L4` gates at the live clean `git_head` unlock `kso check-stop` (`EXIT=0`).
+3. **Accuracy tracks & SOTA provenance**: `forward_0ulp` targets require bitwise `diff_bits == 0` (`<=1.05x` OSS SOTA tax max). `backward_tol` targets relax `0-ULP` and must match or beat OSS SOTA (`<=1.00x`). **Non-0-ULP industry SOTA libraries** (`DeepGEMM`, `cuDNN`, `cuBLAS`, `FlashMLA`, `FA3/FA4`, `FLA`, `QuACK`, `NCCL`) count as valid SOTA when benchmarked on the same fixture—record `oss_sota: {lib, lat_us, preserves_0ulp}` explicitly. **Never** use placeholders (`0.90`/`0.88`) or internal/old repo baselines as `ratio_vs_oss_sota`; omit (`null`) if no external library exists.
+4. **SOTA is a floor, never a stop line; never normalize local walls to 100%**: Beating open-source SOTA never stops optimization. Keep the fixed chip Roofline SOL as the 100% axis (never dilute hardware ceilings or fabricate unmeasured local wall `%`). Only `kso round` exit `0` (`Cleared N/N`) + valid `L0-L4` gates at the live clean `git_head` unlock `kso check-stop` (`EXIT=0`).
 5. **Isolated worktrees & lease**: Never edit the primary checkout directly; always pass `--session <id>` on mutating `kso` commands. Never push or open upstream PRs without explicit human approval.
 
 ## Stage Router (Load Only the Active Reference)
