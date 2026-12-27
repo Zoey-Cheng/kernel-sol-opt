@@ -1,4 +1,4 @@
-ti xi"""Packaged skills & hook installer (`kso install`) with resolved paths [F6, R2-4]."""
+"""Packaged skills & hook installer (`kso install`) with resolved paths [F6, R2-4]."""
 from __future__ import annotations
 
 import json
