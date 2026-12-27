@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""看图自判闭环裁判（v4）：2D/3D Roofline + 多轮实时趋势轨迹 + WebGL 真 3D。
+"""看图自判闭环裁判（v5：过 SOTA 禁停 + 强制 nsys/ncu Profiler 冲顶物理光速墙）。
 
 核心铁律：
-1. 严禁跑满固定 2 轮就交卷！每轮结束必须运行本脚本生成当轮报告（HTML + 2x PNG），
-   并由 agent 亲眼 read_file 看图检查：只要还有任意 REGRESSION 或 OPEN
-   （未达双标尺停手线且未连续两轮 <1.5% + Judge 签字），脚本输出
-   VERDICT=CONTINUE_NEXT_ROUND 并以 exit code 2 退出，强制进入下一轮。
-2. 自动串联历史 round_*.json，画出 R0(基线) -> R1 -> R2 -> ... 实时爬坡轨迹：
-   - 2D/多核类：2D Roofline 多轮折线轨迹 + 多轮 SOL% 爬坡趋势图（含停手线）。
-   - 3D含通信类：离线 WebGL 真 3D 磨砂屋顶轨迹图 + 多轮 实际/理想底 收敛趋势图（含 1.15x 停手线）。
-3. 每次运行自动同步一份当轮快照至 live_rounds/<window_tag>/，供主控巡检聚合上飞书。
+1. 到达开源 SOTA 绝不能停手！凡在 2D/3D Roofline 图上肉眼可见悬在半空（2D/多核 <90% 实卡物理光速、
+   3D 通信重叠 >1.03x 理想底、或小批未贴近硬件延迟底），即便已远超开源 SOTA，一律判 PROFILE_DEEP_DIVE
+   （exit code 2 拒停），强制开 nsys / ncu Profiler 抓取硬件火焰图与底层瓶颈继续深挖。
+2. 唯一合法停手条件（exit code 0，满足其一且 0 REGRESSION）：
+   - STOP_PHYSICAL_SOL：真正贴紧物理光速（2D/多核 >=90% 实卡物理底，或 3D <=1.03x 理想底）且附本轮 ncu/nsys 实证；
+   - STOP_PHYSICAL_WALL：提供真实 ncu/nsys 硬件剖析报告（profiler_used=true + 含 ncu/nsys 指标与路径的 profiler_evidence）
+     + 连续 2 轮不同瓶颈路线净收益 <1.5% + 独立 Judge 签字确认已达不可压缩物理底（judge_signed=true）。
+3. 自动串联历史 round_*.json 画出 2D/3D 多轮爬坡轨迹并自动同步至 live_rounds/<window_tag>/。
 """
 
 from __future__ import annotations
@@ -36,48 +36,77 @@ PW_NODE_PATH = os.environ.get("KERNEL_SOL_PW_NODE_PATH", "")
 SERIES_COLORS = ["#534AB7", "#D85A30", "#185FA5", "#D4537E", "#D97706", "#6B6A66"]
 
 
-def _apply_beyond_sota_probe(
+def _extract_profiler_evidence(item: dict[str, Any]) -> tuple[bool, str, str]:
+    """核验本轮是否真正使用了 ncu / nsys Profiler 并附硬件瓶颈证据。"""
+    tool = str(item.get("profiler_tool", "")).strip().lower()
+    ev = str(item.get("profiler_evidence") or item.get("ncu_evidence") or "").strip()
+    used_flag = bool(item.get("profiler_used", False))
+    mentions_prof = any(k in (tool + " " + ev.lower()) for k in ("ncu", "nsys", "nsight", "compute-sanitizer"))
+    has_valid_ev = (used_flag or mentions_prof) and mentions_prof and len(ev) >= 16
+    return has_valid_ev, (tool or ("ncu/nsys" if mentions_prof else "none")), ev
+
+
+def _judge_beyond_sota_profiler(
     item: dict[str, Any],
-    base_reason: str,
+    milestone_msg: str,
     speedup: float,
-    prev_met_sota: bool,
-    last_gain_pct: float | None,
+    stalled: bool,
+    at_physical_sol: bool,
+    phys_msg: str,
 ) -> dict[str, Any]:
-    """用户三段式停手闭环：
-    Step 1: 到达线 -> 强制联网核查【当前卡型】最新 SOTA (sota_web_verified=true + oss_sota_source)，偏低就修正继续挖；
-    Step 2: 确认 SOTA 正确 -> 强制再多试 1 轮 (PROBE_SOTA)；挖出 >=1.5% 净增益就顺势继续挖；
-    Step 3: 多试 1 轮挖不出更好 (<1.5%) -> 正式放行 STOP_SOTA。
-    """
-    web_ok = bool(item.get("sota_web_verified", False))
-    sota_src = str(item.get("oss_sota_source", "")).strip()
-    if not (web_ok and sota_src):
+    """v5 核心铁律：过 SOTA 绝不停手！必须靠 nsys/ncu Profiler 推至物理光速或物理墙铁证。"""
+    has_prof, prof_tool, prof_ev = _extract_profiler_evidence(item)
+    has_judge = bool(item.get("judge_signed", False))
+
+    if at_physical_sol:
+        if has_prof:
+            return {
+                "status": "STOP_PHYSICAL_SOL",
+                "reason": f"已贴紧 Roofline 物理光速（{phys_msg}；Profiler[{prof_tool}]已核: {prof_ev[:100]}），正式封顶",
+                "speedup": speedup,
+            }
         return {
-            "status": "VERIFY_SOTA",
+            "status": "PROFILE_DEEP_DIVE",
             "reason": (
-                f"已触当前线({base_reason})，先联网搜索【当前卡型+该算子】全网最新开源 SOTA 核对当前 stop_pct 是否正确！"
-                f"若发现 SOTA 偏低→修正 stop_pct 与 gpu_specs.yaml 继续挖；"
-                f"若核实无误→写入 sota_web_verified=true 与 oss_sota_source 后进入多试 1 轮"
+                f"已逼近物理光速（{phys_msg}），但缺本轮 ncu/nsys 硬件验证证据"
+                f"（需填 profiler_used=true, profiler_tool, profiler_evidence），补采确认零残余气泡后封顶"
             ),
             "speedup": speedup,
         }
-    if bool(item.get("sota_probe_done", False)):
-        return {"status": "STOP_SOTA", "reason": f"{base_reason} [联网已核:{sota_src}]（已完成多试 1 轮，正式停手）", "speedup": speedup}
-    if prev_met_sota:
-        if last_gain_pct is not None and last_gain_pct >= 1.5:
-            return {
-                "status": "PROBE_SOTA",
-                "reason": f"{base_reason} [联网已核:{sota_src}]，多试 1 轮又涨 +{last_gain_pct:.1f}%（突破 SOTA！），趁势继续挖",
-                "speedup": speedup,
-            }
-        g_txt = f"+{last_gain_pct:.1f}%" if last_gain_pct is not None else "<1.5%"
+
+    if stalled and has_prof and has_judge:
         return {
-            "status": "STOP_SOTA",
-            "reason": f"{base_reason} [联网已核:{sota_src}]，多试 1 轮净增益 {g_txt} < 1.5% 挖不出更好，正式停手",
+            "status": "STOP_PHYSICAL_WALL",
+            "reason": f"Profiler[{prof_tool}] 铁证+独立 Judge 签字撞不可压缩物理墙（{milestone_msg}；证据: {prof_ev}）",
             "speedup": speedup,
         }
+
+    if not has_prof:
+        return {
+            "status": "PROFILE_DEEP_DIVE",
+            "reason": (
+                f"到达 SOTA 绝不能停（{milestone_msg}），肉眼可见仍在 Roofline 半空！"
+                f"必须立刻开 ncu / nsys Profiler 抓硬件指标并针对第一瓶颈继续深挖！"
+            ),
+            "speedup": speedup,
+        }
+
+    if stalled and not has_judge:
+        return {
+            "status": "PROFILE_DEEP_DIVE",
+            "reason": (
+                f"虽连续 2 轮 <1.5% 且已有 Profiler[{prof_tool}] 证据（{milestone_msg}），"
+                f"但缺独立 Judge 核查 ncu/nsys 报告并签字(judge_signed=true)，拒绝停手"
+            ),
+            "speedup": speedup,
+        }
+
     return {
-        "status": "PROBE_SOTA",
-        "reason": f"SOTA 联网已核对无误({base_reason} [{sota_src}])，按规矩再多试 1 轮（有 >=1.5% 提升继续，否则停手）",
+        "status": "PROFILE_DEEP_DIVE",
+        "reason": (
+            f"已过 SOTA 里程碑（{milestone_msg}）但仍未贴紧 Roofline 物理光速，"
+            f"继续按 Profiler[{prof_tool}] 定位的头号硬件瓶颈深挖下一轮！"
+        ),
         "speedup": speedup,
     }
 
@@ -111,8 +140,9 @@ def judge_item(
     if last_gain_pct is None and recent:
         last_gain_pct = recent[-1]
     stalled = len(recent) >= 2 and all(g < 1.5 for g in recent[-2:])
+    has_prof, prof_tool, prof_ev = _extract_profiler_evidence(item)
+    has_judge = bool(item.get("judge_signed", False))
 
-    # 1. Hard regression gate (>3% slower than baseline)
     if speedup < 0.97:
         return {
             "status": "REGRESSION",
@@ -120,77 +150,80 @@ def judge_item(
             "speedup": speedup,
         }
 
-    # 2. 3D Communication hybrid check
     if cat == "comm_3d":
         ratio = item.get("ratio_vs_ideal_overlap")
         if ratio is None:
             return {
                 "status": "OPEN",
-                "reason": "尚未开多卡实测 3D 通信重叠（需开 8卡/多机实测压至 <=1.15x 理想重叠底）",
+                "reason": "尚未开多卡实测 3D 通信重叠（需开多卡实测并上 nsys/ncu 压至 <=1.03x 或物理墙）",
                 "speedup": speedup,
             }
         ratio = float(ratio)
         max_r = float(thresholds["comm_hybrid"]["max_ratio_vs_ideal_overlap"])
-        if ratio <= max_r:
-            return _apply_beyond_sota_probe(
-                item, f"3D 重叠达标（{ratio:.2f}x <= {max_r:.2f}x 理想底）", speedup, prev_met_sota, last_gain_pct
+        if ratio <= 1.03:
+            return _judge_beyond_sota_profiler(
+                item, f"3D 重叠 {ratio:.3f}x", speedup, stalled, True, f"3D 重叠 {ratio:.3f}x <= 1.03x 几乎全隐藏"
             )
-        if stalled:
-            has_judge = bool(item.get("judge_signed", False))
-            ncu_ev = str(item.get("ncu_evidence", "")).strip()
-            if not (has_judge and ncu_ev):
-                return {
-                    "status": "OPEN",
-                    "reason": f"宣称 3D 连续两轮 <1.5% 撞墙（{ratio:.2f}x），但缺 judge_signed/ncu_evidence，拒绝停手",
-                    "speedup": speedup,
-                }
-            return {"status": "STOP_WALL", "reason": f"独立 Judge 签字撞墙（{ratio:.2f}x，证据: {ncu_ev}）", "speedup": speedup}
-        return {"status": "OPEN", "reason": f"3D 重叠 {ratio:.2f}x > {max_r:.2f}x，仍有隐藏通信空间，须续挖", "speedup": speedup}
+        if ratio <= max_r:
+            return _judge_beyond_sota_profiler(
+                item, f"已过 3D 常规线 {ratio:.3f}x <= {max_r:.2f}x，但距全隐藏(<=1.03x)仍有 {(ratio-1.0)*100:.1f}%",
+                speedup, stalled, False, ""
+            )
+        if stalled and has_prof and has_judge:
+            return {
+                "status": "STOP_PHYSICAL_WALL",
+                "reason": f"Profiler[{prof_tool}] 铁证+独立 Judge 签字撞 3D 物理墙（{ratio:.2f}x，证据: {prof_ev}）",
+                "speedup": speedup,
+            }
+        return {
+            "status": "OPEN" if not has_prof else "PROFILE_DEEP_DIVE",
+            "reason": f"3D 重叠 {ratio:.2f}x > {max_r:.2f}x 且未贴近物理底，必须用 nsys/ncu 查空泡与 SM 争用继续深挖",
+            "speedup": speedup,
+        }
 
-    # 3. 2D Single-kernel or Multi-kernel serial check
     sol_cur = float(item.get("sol_cur_pct", 0.0))
     stop_pct = float(item.get("stop_pct", 65.0))
+    phys_sol_line = float(item.get("physical_sol_pct", 90.0))
     oss_ratio = item.get("ratio_vs_oss_sota")
     max_tax = 1.05 if track == "forward_0ulp" else 1.00
     oss_ok = True if oss_ratio is None else (float(oss_ratio) <= max_tax)
 
     if item.get("small_m_latency", False):
-        if oss_ratio is not None and float(oss_ratio) <= max_tax:
-            return _apply_beyond_sota_probe(
-                item, f"小批延迟追平/胜开源 ({float(oss_ratio):.2f}x <= {max_tax:.2f}x)", speedup, prev_met_sota, last_gain_pct
-            )
-        if stalled:
-            has_judge = bool(item.get("judge_signed", False))
-            ncu_ev = str(item.get("ncu_evidence", "")).strip()
-            if not (has_judge and ncu_ev):
-                return {
-                    "status": "OPEN",
-                    "reason": "小批宣称撞墙但缺 judge_signed/ncu_evidence，拒绝停手",
-                    "speedup": speedup,
-                }
-            return {"status": "STOP_WALL", "reason": f"小批连续两轮 <1.5% 撞墙（证据: {ncu_ev}）", "speedup": speedup}
-        return {"status": "OPEN", "reason": "小批未提供开源对拍或仍落后开源，可继续压启动/分块", "speedup": speedup}
-
-    if sol_cur >= stop_pct and oss_ok:
-        return _apply_beyond_sota_probe(
-            item, f"SOL {sol_cur:.1f}% >= {stop_pct:.0f}% 且对标开源通过", speedup, prev_met_sota, last_gain_pct
-        )
-    if stalled:
-        has_judge = bool(item.get("judge_signed", False))
-        ncu_ev = str(item.get("ncu_evidence", "")).strip()
-        if not (has_judge and ncu_ev):
+        if stalled and has_prof and has_judge:
             return {
-                "status": "OPEN",
-                "reason": "宣称连续两轮 <1.5% 撞墙，但缺少独立 Judge 签字(judge_signed=true)或 ncu/timeline 证据路径(ncu_evidence)，拒绝停手",
+                "status": "STOP_PHYSICAL_WALL",
+                "reason": f"小批经 Profiler[{prof_tool}] 证明已触硬件启动/延迟底且独立 Judge 签字（证据: {prof_ev}）",
                 "speedup": speedup,
             }
-        return {"status": "STOP_WALL", "reason": f"独立 Judge 签字撞墙（证据: {ncu_ev}）", "speedup": speedup}
+        ms = f"小批对开源 {float(oss_ratio):.2f}x" if oss_ratio is not None else "小批延迟"
+        return _judge_beyond_sota_profiler(
+            item, f"{ms}，但肉眼可见仍远未贴 Roofline 边", speedup, stalled, False, ""
+        )
 
-    gap = max(0.0, stop_pct - sol_cur)
+    if sol_cur >= phys_sol_line and oss_ok:
+        return _judge_beyond_sota_profiler(
+            item, f"SOL {sol_cur:.1f}%", speedup, stalled, True, f"实测 SOL {sol_cur:.1f}% >= {phys_sol_line:.0f}% 物理光速线"
+        )
+
+    if sol_cur >= stop_pct and oss_ok:
+        return _judge_beyond_sota_profiler(
+            item, f"已过 SOTA 线(SOL {sol_cur:.1f}% >= {stop_pct:.0f}%)，但距 Roofline 屋顶仍差 {max(0.0, phys_sol_line - sol_cur):.1f}%",
+            speedup, stalled, False, ""
+        )
+
+    if stalled and has_prof and has_judge:
+        return {
+            "status": "STOP_PHYSICAL_WALL",
+            "reason": f"Profiler[{prof_tool}] 铁证+独立 Judge 签字撞物理墙（SOL {sol_cur:.1f}%，证据: {prof_ev}）",
+            "speedup": speedup,
+        }
+
+    gap = max(0.0, phys_sol_line - sol_cur)
     extra = "" if oss_ok else f" 且落后开源 ({float(oss_ratio):.2f}x > {max_tax:.2f}x)"
+    prof_hint = "（缺 ncu/nsys 报告，必须先开 Profiler 定硬件瓶颈！）" if not has_prof else f"（已采 {prof_tool}，继续攻第一瓶颈！）"
     return {
         "status": "OPEN",
-        "reason": f"未达停手线（SOL {sol_cur:.1f}% vs {stop_pct:.0f}%，差 {gap:.1f}%{extra}），必须进入下一轮",
+        "reason": f"在 Roofline 半空（SOL {sol_cur:.1f}%，距 90% 物理光速差 {gap:.1f}%{extra}）{prof_hint}",
         "speedup": speedup,
     }
 
@@ -723,8 +756,8 @@ def build_html_report(
 ) -> str:
     gpu_name = data.get("gpu", "unknown").upper()
     round_num = data.get("round", 1)
-    n_open = sum(1 for x in judged if x["judge"]["status"] in ("OPEN", "VERIFY_SOTA", "PROBE_SOTA"))
-    n_probe = sum(1 for x in judged if x["judge"]["status"] in ("VERIFY_SOTA", "PROBE_SOTA"))
+    n_open = sum(1 for x in judged if x["judge"]["status"] in ("OPEN", "PROFILE_DEEP_DIVE", "VERIFY_SOTA", "PROBE_SOTA"))
+    n_probe = sum(1 for x in judged if x["judge"]["status"] in ("PROFILE_DEEP_DIVE", "VERIFY_SOTA", "PROBE_SOTA"))
     n_reg = sum(1 for x in judged if x["judge"]["status"] == "REGRESSION")
     n_stop = sum(1 for x in judged if x["judge"]["status"].startswith("STOP"))
     verdict = "ALLOW_STOP" if (n_open == 0 and n_reg == 0) else "CONTINUE_NEXT_ROUND"
@@ -742,7 +775,7 @@ def build_html_report(
         it = row["item"]
         j = row["judge"]
         st = j["status"]
-        b_cls = "b-stop" if st.startswith("STOP") else ("b-reg" if st == "REGRESSION" else ("b-probe" if st in ("VERIFY_SOTA", "PROBE_SOTA") else "b-open"))
+        b_cls = "b-stop" if st.startswith("STOP") else ("b-reg" if st == "REGRESSION" else ("b-probe" if st in ("PROFILE_DEEP_DIVE", "VERIFY_SOTA", "PROBE_SOTA") else "b-open"))
         cat_lbl = {"single_2d": "2D单核", "multi_serial": "多核串行", "comm_3d": "3D含通信"}.get(it.get("category", "single_2d"), "2D")
         pts = trajs.get(_item_key(it), [])
         if it.get("category") == "comm_3d":
@@ -913,8 +946,8 @@ def main() -> None:
 
     trajs = build_trajectories(history, judged)
 
-    n_open = sum(1 for x in judged if x["judge"]["status"] in ("OPEN", "VERIFY_SOTA", "PROBE_SOTA"))
-    n_probe = sum(1 for x in judged if x["judge"]["status"] in ("VERIFY_SOTA", "PROBE_SOTA"))
+    n_open = sum(1 for x in judged if x["judge"]["status"] in ("OPEN", "PROFILE_DEEP_DIVE", "VERIFY_SOTA", "PROBE_SOTA"))
+    n_probe = sum(1 for x in judged if x["judge"]["status"] in ("PROFILE_DEEP_DIVE", "VERIFY_SOTA", "PROBE_SOTA"))
     n_reg = sum(1 for x in judged if x["judge"]["status"] == "REGRESSION")
     n_stop = sum(1 for x in judged if x["judge"]["status"].startswith("STOP"))
     verdict = "ALLOW_STOP" if (n_open == 0 and n_reg == 0) else "CONTINUE_NEXT_ROUND"

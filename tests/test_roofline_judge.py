@@ -21,51 +21,55 @@ def _run_judge(inp: Path, out_dir: Path, targets: Path | None = None) -> tuple[i
     return p.returncode, summary, p.stdout
 
 
-def test_three_stage_sota_state_machine(tmp_path: Path) -> None:
-    """Verify: hit line -> VERIFY_SOTA -> raise/confirm -> PROBE_SOTA -> >=1.5% keep digging -> <1.5% STOP_SOTA."""
-    # 1. Hit old stop_pct=65% without web verification -> VERIFY_SOTA (exit 2)
+def test_beyond_sota_profiler_state_machine(tmp_path: Path) -> None:
+    """v5: passing SOTA never stops; must use ncu/nsys profiler until >=90% physical SOL or judge-signed physical wall."""
+    # 1. Hit old SOTA stop_pct=72% (75%) without profiler -> PROFILE_DEEP_DIVE (exit 2)
     r1 = tmp_path / "round_1.json"
     r1.write_text(json.dumps({
         "gpu": "h100_sxm", "round": 1,
-        "items": [{"id": "attn", "name": "H100 FA3", "category": "single_2d", "sol_cur_pct": 66.0, "stop_pct": 65.0, "lat_base_us": 100.0, "lat_cur_us": 80.0}],
+        "items": [{"id": "attn", "name": "H100 FA3", "category": "single_2d", "sol_cur_pct": 75.0, "stop_pct": 72.0, "lat_base_us": 100.0, "lat_cur_us": 70.0}],
     }))
     rc, s, _ = _run_judge(r1, tmp_path)
-    assert rc == 2 and s["items"][0]["status"] == "VERIFY_SOTA"
+    assert rc == 2 and s["items"][0]["status"] == "PROFILE_DEEP_DIVE"
 
-    # 2. Web check discovers H100 FA3 SOTA is 72% -> raise stop_pct -> OPEN
-    r1.write_text(json.dumps({
-        "gpu": "h100_sxm", "round": 1,
-        "items": [{"id": "attn", "name": "H100 FA3", "category": "single_2d", "sol_cur_pct": 66.0, "stop_pct": 72.0, "lat_base_us": 100.0, "lat_cur_us": 80.0, "sota_web_verified": True, "oss_sota_source": "FA3_H100_bench"}],
-    }))
-    rc, s, _ = _run_judge(r1, tmp_path)
-    assert rc == 2 and s["items"][0]["status"] == "OPEN"
-
-    # 3. Round 2 reaches verified 75% -> PROBE_SOTA (must dig 1 more round)
+    # 2. Reaches 91% physical SOL without profiler evidence -> still PROFILE_DEEP_DIVE
     r2 = tmp_path / "round_2.json"
     r2.write_text(json.dumps({
         "gpu": "h100_sxm", "round": 2,
-        "items": [{"id": "attn", "name": "H100 FA3", "category": "single_2d", "sol_cur_pct": 75.0, "stop_pct": 72.0, "lat_base_us": 100.0, "lat_cur_us": 70.4, "sota_web_verified": True, "oss_sota_source": "FA3_H100_bench"}],
+        "items": [{"id": "attn", "name": "H100 FA3", "category": "single_2d", "sol_cur_pct": 91.0, "stop_pct": 72.0, "lat_base_us": 100.0, "lat_cur_us": 58.0}],
     }))
     rc, s, _ = _run_judge(r2, tmp_path)
-    assert rc == 2 and s["items"][0]["status"] == "PROBE_SOTA"
+    assert rc == 2 and s["items"][0]["status"] == "PROFILE_DEEP_DIVE"
 
-    # 4. Round 3 extra probe gains +5% -> PROBE_SOTA (continue riding gain)
+    # 3. Reaches 91% physical SOL WITH ncu evidence -> STOP_PHYSICAL_SOL (exit 0)
     r3 = tmp_path / "round_3.json"
     r3.write_text(json.dumps({
         "gpu": "h100_sxm", "round": 3,
-        "items": [{"id": "attn", "name": "H100 FA3", "category": "single_2d", "sol_cur_pct": 79.0, "stop_pct": 72.0, "lat_base_us": 100.0, "lat_cur_us": 66.8, "sota_web_verified": True, "oss_sota_source": "FA3_H100_bench"}],
+        "items": [{
+            "id": "attn", "name": "H100 FA3", "category": "single_2d",
+            "sol_cur_pct": 91.0, "stop_pct": 72.0, "lat_base_us": 100.0, "lat_cur_us": 58.0,
+            "profiler_used": True, "profiler_tool": "ncu",
+            "profiler_evidence": "ncu /tmp/fa3.ncu-rep TC=91.2% stall_math=74% spill=0",
+        }],
     }))
     rc, s, _ = _run_judge(r3, tmp_path)
-    assert rc == 2 and s["items"][0]["status"] == "PROBE_SOTA"
+    assert rc == 0 and s["verdict"] == "ALLOW_STOP" and s["items"][0]["status"] == "STOP_PHYSICAL_SOL"
 
-    # 5. Round 4 extra probe only +0.4% -> STOP_SOTA (exit 0)
+    # 4. Mid-air 55% + 2 stalled rounds + ncu report + judge_signed -> STOP_PHYSICAL_WALL (exit 0)
     r4 = tmp_path / "round_4.json"
     r4.write_text(json.dumps({
         "gpu": "h100_sxm", "round": 4,
-        "items": [{"id": "attn", "name": "H100 FA3", "category": "single_2d", "sol_cur_pct": 79.4, "stop_pct": 72.0, "lat_base_us": 100.0, "lat_cur_us": 66.5, "sota_web_verified": True, "oss_sota_source": "FA3_H100_bench"}],
+        "items": [{
+            "id": "sparse", "name": "Sparse Attn", "category": "single_2d",
+            "sol_cur_pct": 55.0, "stop_pct": 40.0, "lat_base_us": 100.0, "lat_cur_us": 50.0,
+            "recent_round_gains_pct": [0.9, 0.3],
+            "profiler_used": True, "profiler_tool": "ncu",
+            "profiler_evidence": "ncu /tmp/sparse.ncu-rep dram_bw=89% L2_hit=28% spill=0",
+            "judge_signed": True,
+        }],
     }))
     rc, s, _ = _run_judge(r4, tmp_path)
-    assert rc == 0 and s["verdict"] == "ALLOW_STOP" and s["items"][0]["status"] == "STOP_SOTA"
+    assert rc == 0 and s["verdict"] == "ALLOW_STOP" and s["items"][0]["status"] == "STOP_PHYSICAL_WALL"
 
 
 def test_missing_targets_rejected_with_exit_3(tmp_path: Path) -> None:
