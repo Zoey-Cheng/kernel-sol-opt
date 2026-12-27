@@ -1,0 +1,244 @@
+"""Tests for fail-closed judge.py (F2, F3, F5, B2, B4, R2-1, R2-2)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from kernel_sol_opt.gate import sha256_file
+from kernel_sol_opt.judge import judge_round
+
+
+def _mk_prof(tmp_path: Path, name: str = "ncu_r1.rep") -> dict:
+    p = tmp_path / name
+    p.write_text("ncu hardware counters: dram=84% tc=88%", encoding="utf-8")
+    return {"tool": "ncu", "path": str(p), "sha256": sha256_file(p)}
+
+
+def _mk_judge_signoff(tmp_path: Path, tid: str) -> str:
+    p = tmp_path / f"signoff_{tid}.json"
+    p.write_text(json.dumps({"target_id": tid, "signed": True, "verdict": "DONE_WALL"}), encoding="utf-8")
+    return str(p)
+
+
+def test_fail_closed_defaults_and_sota_floor_b2(tmp_path: Path) -> None:
+    wcfg = {
+        "tag": "w2d",
+        "gpus": ["h100_sxm"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "gemm_fp8",
+                "name": "GEMM FP8",
+                "category": "single_2d",
+                "op_subtype": "tc_gemm_fp8",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "gpus": ["h100_sxm"],
+                "priority": "P0",
+                "e2e_share": 0.3,
+                "sota_required": True,
+            }
+        ],
+    }
+    # High SOL (>=92% practical) but missing profiler_artifact -> PROFILE_DEEP_DIVE (fail-closed!)
+    r1 = {
+        "gpu": "h100_sxm",
+        "round": 1,
+        "items": [
+            {
+                "id": "gemm_fp8",
+                "flops": 1.7776e11,
+                "bytes_fused": 1e7,
+                "lat_base_us": 130.0,
+                "lat_cur_us": 102.0,
+                "vs_base_ci": {"lo": 1.25, "hi": 1.30},
+                "vs_prev_ci": {"lo": 1.25, "hi": 1.30},
+                "ratio_vs_oss_sota": 1.02,
+                "profiler_evidence": "ncu long enough string without file",
+            }
+        ],
+    }
+    p1 = tmp_path / "r1.json"
+    p1.write_text(json.dumps(r1), encoding="utf-8")
+    s1 = judge_round(r1, p1, wcfg, tmp_path / "out1", strict=True)
+    assert s1["exit_code"] == 2
+    assert s1["items"][0]["status"] == "PROFILE_DEEP_DIVE"
+
+    # Add real profiler artifact, but slower than SOTA (>1.05x) -> OPEN (not DONE_SOL!)
+    r1["items"][0]["profiler_artifact"] = _mk_prof(tmp_path)
+    r1["items"][0]["ratio_vs_oss_sota"] = 1.12
+    s2 = judge_round(r1, p1, wcfg, tmp_path / "out2", strict=True)
+    assert s2["items"][0]["status"] == "OPEN"
+
+    # Beat SOTA + real profiler -> DONE_SOL (EXIT=0) + R0 rescaled to practical axis (F5)
+    r1["items"][0]["ratio_vs_oss_sota"] = 0.98
+    s3 = judge_round(r1, p1, wcfg, tmp_path / "out3", strict=True)
+    assert s3["exit_code"] == 0
+    assert s3["items"][0]["status"] == "DONE_SOL"
+    assert s3["items"][0]["trajectory"][0]["sol_practical_pct"] > 70.0
+
+
+def test_split_ci_regression_and_dead_ends_done_wall_r2_1(tmp_path: Path) -> None:
+    wcfg = {
+        "tag": "w2d",
+        "gpus": ["h100_sxm"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "moe_fused",
+                "name": "MoE Fused",
+                "category": "multi_serial",
+                "precision": "bf16",
+                "track": "forward_0ulp",
+                "gpus": ["h100_sxm"],
+                "priority": "P0",
+                "e2e_share": 0.3,
+            }
+        ],
+    }
+    prof = _mk_prof(tmp_path)
+    # Silent regression from 1.50x back to 1.20x: vs_base_ci > 1.0, but vs_prev_ci.hi < 0.99 -> REGRESSION!
+    r_reg = {
+        "gpu": "h100_sxm",
+        "round": 2,
+        "items": [
+            {
+                "id": "moe_fused",
+                "flops": 4e10,
+                "bytes_fused": 5e7,
+                "lat_base_us": 150.0,
+                "lat_cur_us": 125.0,
+                "vs_base_ci": {"lo": 1.18, "hi": 1.22},
+                "vs_prev_ci": {"lo": 0.78, "hi": 0.82},
+                "hypothesis_id": "h_bad",
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p_reg = tmp_path / "r_reg.json"
+    p_reg.write_text(json.dumps(r_reg), encoding="utf-8")
+    s_reg = judge_round(r_reg, p_reg, wcfg, tmp_path / "out_reg", strict=True)
+    assert s_reg["items"][0]["status"] == "REGRESSION"
+
+    # Verified dead_ends.jsonl with 2 distinct hypotheses + Judge signoff -> DONE_WALL even when vs_base_ci=1.50x!
+    de = tmp_path / "dead_ends.jsonl"
+    de.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "target_id": "moe_fused",
+                        "gpu": "h100_sxm",
+                        "floor_revision": 1,
+                        "hypothesis_id": "h_splitk",
+                        "vs_prev_ci": {"lo": 0.995, "hi": 1.008},
+                        "profiler_artifact": prof,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "target_id": "moe_fused",
+                        "gpu": "h100_sxm",
+                        "floor_revision": 1,
+                        "hypothesis_id": "h_warpspec",
+                        "vs_prev_ci": {"lo": 0.992, "hi": 1.005},
+                        "profiler_artifact": prof,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r_wall = {
+        "gpu": "h100_sxm",
+        "round": 3,
+        "items": [
+            {
+                "id": "moe_fused",
+                "flops": 4e10,
+                "bytes_fused": 5e7,
+                "lat_base_us": 150.0,
+                "lat_cur_us": 100.0,
+                "vs_base_ci": {"lo": 1.48, "hi": 1.52},
+                "vs_prev_ci": {"lo": 0.995, "hi": 1.005},
+                "profiler_artifact": prof,
+                "judge_signoff_path": _mk_judge_signoff(tmp_path, "moe_fused"),
+            }
+        ],
+    }
+    p_wall = tmp_path / "r_wall.json"
+    p_wall.write_text(json.dumps(r_wall), encoding="utf-8")
+    s_wall = judge_round(r_wall, p_wall, wcfg, tmp_path / "out_wall", dead_ends_path=de, strict=True)
+    assert s_wall["exit_code"] == 0
+    assert s_wall["items"][0]["status"] == "DONE_WALL"
+    assert len(s_wall["items"][0]["distinct_hypotheses"]) == 2
+
+
+def test_per_item_floor_revision_and_3d_b200_no_false_floor_b4_r2_2(tmp_path: Path) -> None:
+    wcfg = {
+        "tag": "w3d",
+        "gpus": ["b200"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "ep_comm",
+                "name": "EP8 B200",
+                "category": "comm_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "gpus": ["b200"],
+                "comm_mode": "ce_sharp",
+                "priority": "P0",
+                "e2e_share": 0.3,
+            },
+            {
+                "id": "tp_comm",
+                "name": "TP8 B200",
+                "category": "comm_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "gpus": ["b200"],
+                "comm_mode": "ce_sharp",
+                "priority": "P1",
+                "e2e_share": 0.2,
+            },
+        ],
+    }
+    prof = _mk_prof(tmp_path, "nsys_r1.sqlite")
+    prof["tool"] = "nsys"
+    # ep_comm achieves 600 GB/s on B200 (ratio_prac=0.75 <= 1.03, ratio_theo=1.50 > 0.995) -> DONE_SOL (NOT FLOOR_INVALIDATED!)
+    # tp_comm claims impossible 1200 GB/s (>900 GB/s theoretical) -> FLOOR_INVALIDATED (EXIT=4)
+    r1 = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "ep_comm",
+                "comm_link": "nvlink",
+                "comm_bytes": 90e6,
+                "t_local_us": 100.0,
+                "t_local_theo_us": 80.0,
+                "lat_base_us": 260.0,
+                "lat_cur_us": 150.0,
+                "profiler_artifact": prof,
+            },
+            {
+                "id": "tp_comm",
+                "comm_link": "nvlink",
+                "comm_bytes": 90e6,
+                "t_local_us": 50.0,
+                "t_local_theo_us": 40.0,
+                "lat_base_us": 120.0,
+                "lat_cur_us": 75.0,
+                "profiler_artifact": prof,
+            },
+        ],
+    }
+    p1 = tmp_path / "r1.json"
+    p1.write_text(json.dumps(r1), encoding="utf-8")
+    s1 = judge_round(r1, p1, wcfg, tmp_path / "out", strict=True)
+    by_id = {x["id"]: x for x in s1["items"]}
+    assert by_id["ep_comm"]["status"] == "DONE_SOL"
+    assert by_id["tp_comm"]["status"] == "FLOOR_INVALIDATED"
+    assert s1["exit_code"] == 4

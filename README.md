@@ -1,76 +1,87 @@
 # kernel-sol-opt
 
-> **Hardware-grounded Speed-of-Light (SOL) Roofline optimization, 2D/3D trend visualization, and multi-agent closed-loop verification harness for GPU kernels (Blackwell B200/GB300 & Hopper H100/H20).**
+> **Hardware-grounded 2D+3D Speed-of-Light (SOL) Roofline optimization, live visual boards, and fail-closed verification harness for GPU kernels (Blackwell B200/GB300 & Hopper H100/H20).**
 
-`kernel-sol-opt` 是一套面向高性能 GPU 算子（特别是要求**训推逐比特 0-ULP 一致**的 LLM / MoE / Attention 算子）的系统化寻优方法论与自动化裁判工具链：
+`kernel-sol-opt` is a standalone, zero-intrusion optimization harness and skill pack for any external GPU kernel repository. It mounts onto your repo through a single config file (`kso.yaml`) and drives iterative, profiler-grounded optimization via one unified CLI (`kso`).
 
-- **四类算子物理光速（SOL）与双标尺算账**：覆盖 `2D 单核`、`无通信多核串行（SOLAR 双光速）`、`片上/稀疏耦合`、`3D 含跨卡通信重叠（≤1.15× 理想重叠底）`。
-- **分卡独立 SOTA 锚点（严禁跨卡套阈值）**：为 `B200 (SM100)`、`GB300 (SM103)`、`H100 SXM (SM90)`、`H20 (SM90)` 分别维护实测校准与公网开源 SOTA 锚点。
-- **三段式防放水停手闭环（硬编码在裁判脚本里）**：
-  1. **到线 → `VERIFY_SOTA`（退出码 2 拒停）**：强制针对当前卡型联网核对最新开源 SOTA，若原定义偏低则修正停手线继续挖；
-  2. **确认 SOTA 准确 → `PROBE_SOTA`（退出码 2 拒停）**：强制再多试 1 轮试探超越 SOTA，若挖出 `≥1.5%` 净增益则顺势继续挖；
-  3. **多试 1 轮挖不出更好（`<1.5%`）→ `STOP_SOTA`（退出码 0）**：正式放行停手。
-- **2D + 离线 WebGL 真 3D 实时趋势图**：自动串联历史 `round_*.json`，输出 `R0 → R1 → R2 → ...` 多轮爬坡折线、离线零 CDN 的可旋转 WebGL 真 3D Roofline 磨砂屋顶轨迹，以及 2× 高清 PNG 供优化 Agent 亲眼看图决策。
-- **零侵入设计，随时可并入主算子仓库**：全包无硬编码绝对路径，可通过 `git subtree` 或作为 `tools/kernel-sol-opt/` 直接集成进 `Invariant-kernel` 等上游算子库。
+## Core Methodology (1-Page Overview)
 
-## 仓库结构
+1. **4 Kernel Categories & 2 Accuracy Tracks**:
+   - **2D Single-GPU**: `single_2d` (compute/memory-bound kernels), `multi_serial` (multi-kernel fusion), `onchip_coupled` (register/SMEM-coupled kernels).
+   - **3D Multi-GPU**: `comm_3d` (pure collectives such as TP AllReduce / SHARP and comm-compute overlap such as EP All-to-All + MoE).
+   - **Tracks**: `forward_0ulp` enforces strict bitwise equality (`diff_bits == 0`, max `<=1.05x` OSS SOTA tax); `backward_tol` uses numerical tolerance (`allclose` + cosine) and must match or beat OSS SOTA (`<=1.00x`).
+2. **Dual SOL Accounting (Theoretical Floor vs Calibrated Practical Roof)**:
+   - **Theoretical chip/link peaks** (`gpu_specs.yaml`) serve exclusively as the anti-error **Top Intercept (`FLOOR_INVALIDATED`, `EXIT=4`)** when 2D exceeds `100.5%` (excluding launch floor `t_floor`) or 3D breaks its theoretical/empirical floor (`<0.995x`).
+   - **Calibrated practical ceilings** (STREAM / cuBLASLt / DeepGEMM / empirical NVLink & IB) define the achievable `100%` roof for `DONE_SOL`—without arbitrary algorithm-factor discounts.
+3. **SOTA Is a Floor, Never a Stop Line (`1 Intercept + 3 Exits`)**:
+   - Falling below OSS SOTA blocks `DONE_SOL`; beating OSS SOTA still returns `EXIT=2` until a target clears one of three fail-closed exits (with `0` regression across both `vs_base_ci` and `vs_prev_ci` 95% Student-t CIs):
+     - **`DONE_SOL`**: 2D `>=92%` practical ceiling (or small-M `<=1.15x t_floor`), 3D `<=1.03x` (CE/SHARP) or `<=1.05x` (SM-only), plus verified local `ncu`/`nsys` artifact SHA-256.
+     - **`DONE_WALL`**: `>=2` distinct hypotheses in ledger + verified `dead_ends.jsonl` (same `(target, gpu, floor_revision)`) with incremental `vs_prev_ci.hi` gain `< max(1.5%, e2e_floor / e2e_share)`, plus profiler SHA-256 and independent Judge sign-off JSON.
+     - **`DONE_BUDGET` / `BLOCKED_EXTERNAL`**: ACCEPT-only round cap retires non-P0 targets; P0 emits `BUDGET_ESCALATE` requiring a human confirmation file. External quota/cluster failures retire as `BLOCKED_EXTERNAL` with evidence.
+4. **Fail-Closed State Machine & L0–L4 Release Ladder**:
+   - Immutable contract fields in `kso.yaml` are locked via canonical `contract_sha256` (while mutable cluster/ops commands are tracked separately via `ops_sha256`).
+   - Single-writer session leases prevent concurrent corruption and support warm context handoff without releasing GPUs.
+   - `kso check-stop` returns `EXIT=0` (safe to release GPUs) **only** when S2 reaches `Cleared N/N` **and** every required `L0–L4` gate passed on the live clean `git_head`. Any `reopen` (e.g. post-merge 2D->3D coupling recheck) automatically invalidates prior S3 gates.
 
-```text
-kernel-sol-opt/
-├── docs/
-│   └── METHODOLOGY.md          # 完整方法论总纲（0-ULP红线/四类终局/逐代通信硬件/6步多Agent闭环/三段式停手/开源出处）
-├── hardware/
-│   └── gpu_specs.yaml          # 分卡硬件规格、分卡停手下界与分卡开源 SOTA 锚点（B200/GB300/H100/H20）
-├── kernel_sol_opt/
-│   ├── sol_calc.py             # 四类算子物理光速与理论最小流量计算器
-│   ├── roofline_judge.py       # 2D+WebGL 3D 实时趋势画图 + 三段式停手裁判
-│   ├── gate_runner.py          # 0-ULP / 数值容差 + 同卡 ABBA 配对计时门禁骨架
-│   ├── live_board.py           # 多窗实时轮次趋势聚合 HTML 看板
-│   └── supervisor_audit.py     # 多 worktree 红线（0-ULP / 禁合成样本）静态巡检
-├── contracts/
-│   ├── subagent_opt_contract.md # 多 Agent 寻优统一执行契约
-│   ├── spec_schema.md          # 算子目标 Spec 写法规范
-│   └── examples/               # 示例 Spec、目标清单与轮次 JSON
-└── tests/                      # 完整 pytest 单测（三段式状态机 / 分卡阈值 / 2D+3D 渲染）
-```
-
-## 快速上手
+## 5-Minute Quickstart
 
 ```bash
-# 1. 安装（Python >= 3.10）
+# 1. Install package (Python >= 3.9, pure PyYAML runtime dep)
 pip install -e ".[dev]"
 
-# 2. 运行全套单测
-pytest -q
+# 2. Install the 2 decoupled agent skills (`kso-optimize` + `gpu-profiler-triage`) and optional stop hook
+kso install --target all --with-hooks
 
-# 3. 计算单个算子的物理光速（SOL）账本
-sol-calc --spec contracts/examples/b200_moe_example.yaml
+# 3. Scaffold a single-source kso.yaml inside your kernel workspace
+kso init --template --project-name my-kernels --out kso.yaml
 
-# 4. 运行 2D/3D 实时趋势与三段式停手裁判（加 --render-png 可由 Chrome 导出 2x PNG）
-roofline-judge \
-  --input contracts/examples/round_example.json \
-  --targets contracts/examples/targets_example.json \
-  --out-dir ./out_report
+# 4. Initialize a window state & acquire single-writer lease
+kso init --config kso.yaml --window gpu_2d --session sess_01
+
+# 5. Inspect active targets, run a judged round, refresh Roofline SVG/HTML/PNG + live board
+kso next --config kso.yaml --window gpu_2d --session sess_01
+kso round --config kso.yaml --window gpu_2d --session sess_01 --input round1.json --render-png
+
+# 6. Run red-line audit, L0-L4 verification gates, and fail-closed GPU release check
+kso audit --config kso.yaml --window gpu_2d
+kso gate --config kso.yaml --level L0_STATIC --window gpu_2d --session sess_01
+kso check-stop --config kso.yaml --window gpu_2d
 ```
 
-## 设计参考与开源致谢（References & Credits）
+## Unified CLI (`kso`) & SDK
 
-本仓库的方法论与工具链不是拍脑袋自造，而是站在以下公开开源项目与研究工作之上，针对**训推逐比特 0-ULP 一致**与**跨代 GPU（Hopper / Blackwell）2D+3D 闭环寻优**做的系统整合与工程化：
+- **CLI (11 commands)**: `kso install`, `kso init`, `kso lease`, `kso next`, `kso round`, `kso gate`, `kso audit`, `kso board`, `kso override`, `kso check-stop`, `kso sol`.
+- **Python Gate SDK** (`from kernel_sol_opt.gate import ...`): `verify_real_data_manifest` (disk SHA-256 check), `check_forward_0ulp_tensors`, `check_backward_tolerance`, `abba_paired_benchmark_us` (cold-L2 flush + paired 95% CI), `compute_paired_ci`.
+- **Two Decoupled Skills** (packaged inside the wheel):
+  - `kso-optimize`: Campaign intake (`TP`/`EP`/arch mapping + R0 bring-up + upfront GPU confirmation), iterative S2 loop, and S3 merge/coupling/release.
+  - `gpu-profiler-triage`: Standalone `ncu`/`nsys` bottleneck triage for Hopper & Blackwell.
 
-| 方向 | 参考开源项目 / 论文 | 在 `kernel-sol-opt` 中借鉴的核心做法 |
-| --- | --- | --- |
-| **自动寻优主线 & 独立裁判** | **NVIDIA [`NVlabs/kda`](https://github.com/NVlabs/kda)**（Kernel Development Assistant） | 五层代理分工（摸底 → 改码 → 剖析 → 验收 → 沉淀）与 **Isolated Judge**（Proposer / Judge 上下文彻底隔离，严防自测放水） |
-| **物理光速（SOL）标尺** | **NVIDIA + Stanford SOLAR / SOL-ExecBench** | 物理光速建模与多核「不融合底 vs 融合底」双光速拆解（`sol_calc.py`） |
-| **微架构百科 & `ncu` 剖析** | **MIT Han Lab [`KernelWiki`](https://github.com/mit-han-lab/KernelWiki)** & **[`ncu-report-skill`](https://github.com/mit-han-lab/ncu-report-skill)** | TMA / Warp 特化 / SMEM Bank / 寄存器压力 / PDL 调优清单与 `ncu` 硬件 Stall 根因归因 |
-| **失败判死经验库** | **[`BBuf/KDA-Pilot`](https://github.com/BBuf/KDA-Pilot)** | 每轮失败与负优化路线强制沉淀进 `learnings.md`，避免多轮重复撞墙 |
-| **多路进化赛马** | **Meta `KernelEvolve`**（2025/2026） | 同一热点并行探索 2–3 条异构路线（架构融合 / 分块流水 / 调度重叠），同卡冷 L2 ABBA 选优进化 |
-| **无状态防失忆轮换** | **Stanford / Cognition `Kevin-32B`** | 多轮寻优屏蔽历史长日志，只传纯客观事实包 + ≤5 行 `ncu` 摘要 + 判死库 |
-| **3D 通信 Roofline 与通信优化** | **Google DeepMind《*How to Scale Your Model*》** · **ByteDance `FLUX` / `Triton-distributed` / `FlashComm`** · **DeepSeek `DeepEP`** · **NVIDIA PTX ISA** | `max(T_local, T_comm)` 3D 重叠上限、Tile 级核内重叠、SM-free 低 SM 税搬运、机内去重+跨机分层，以及 Hopper/Blackwell 逐代硬件特性（NVLink4/5、SHARP v3/v4、`multimem`、PDL、IBGDA） |
-| **汇编级微调与分卡 SOTA 锚点** | **NVIDIA `ncu` / `CompileIQ (ptxas ACF)` / `CUTLASS` / `cuBLASLt` / `TensorRT-LLM`** · **Dao-AILab `FlashAttention-3/4` / `SonicMoE` / `QuACK`** · **DeepSeek `DeepGEMM`** · **`FlashInfer`** · **`Liger-Kernel`** | 分卡（B200 / GB300 / H100 / H20）独立 SOTA 标尺与同卡同 shape 实测对拍（`hardware/gpu_specs.yaml`） |
+## Architecture
 
-## 集成进上游算子库（如 `Invariant-kernel`）
+```text
+kernel_sol_opt/
+├── cli.py              # Single `kso` entrypoint (11 commands)
+├── config.py           # `kso.yaml` v3 schema, validator, partitioned contract/ops hashing
+├── sol.py              # Dual theoretical & calibrated practical 2D/3D SOL calculator
+├── gate.py             # Real-data manifest verifier, 0-ULP/tol/ABBA-CI SDK, L0-L4 runner
+├── judge.py            # Fail-closed 1-Intercept + 3-Exits Roofline Judge
+├── report.py           # Flat-palette 2D/3D SVG/HTML renderer, headless Chrome PNG, live board
+├── state.py            # Atomic (target, gpu) state machine, leases, S3 git_head gate lock
+├── audit.py            # Config-driven scope, env-prefix, and anti-synthetic auditor
+├── installer.py        # Cross-client skills & multi-window stop-hook installer
+├── data/gpu_specs.yaml # Single source of truth for B200 / GB300 / H100 / H20 specs
+├── hooks/stop_guard.py # Multi-window stop reminder hook
+└── skills/             # Packaged `kso-optimize` (4 MD) + `gpu-profiler-triage` (3 MD)
+```
 
-本仓库所有 CLI 均通过显式参数接收目标路径（`--specs` / `--targets` / `--out-dir` / `--live-dir`），无外部路径硬编码；待方法论与基准收敛后，可直接以子目录或 `git subtree` 方式合入 `tools/kernel-sol-opt/`。
+## References & Credits
+
+Built on ideas from open-source GPU kernel engineering and research:
+- **NVIDIA `NVlabs/kda`** (multi-stage kernel workflow & isolated Judge)
+- **NVIDIA + Stanford `SOLAR` / `SOL-ExecBench`** (hardware Speed-of-Light modeling & multi-kernel dual roofs)
+- **MIT Han Lab `KernelWiki`** & **`ncu-report-skill`** (TMA / warp specialization / `ncu` stall triage)
+- **Meta `KernelEvolve`** & **`BBuf/KDA-Pilot`** (multi-route hypothesis exploration & dead-end memory)
+- **Google DeepMind *How to Scale Your Model***, **ByteDance `FLUX` / `Triton-distributed`**, **DeepSeek `DeepEP` / `DeepGEMM`**, **Dao-AILab `FlashAttention-3/4` / `SonicMoE`**, **`FlashInfer`**, **`Liger-Kernel`**
 
 ## License
 

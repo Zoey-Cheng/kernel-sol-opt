@@ -1,0 +1,648 @@
+"""Fail-closed 2D+3D Roofline Judge (v6: 1 Intercept + 3 Exits).
+
+Fixes all Round 1 & Round 2 verified defects:
+- F2: Ledger-aware evaluation (inherits LOCKED, skips QUEUED/R0_PENDING, merges contract
+      op_subtype/precision/budget, writes input_path + full plot fields into summary).
+- F3/B2: Default fail-closed (requires real disk profiler SHA & Judge signoff JSON; rejects
+      self-reported hypothesis_history when ledger exists; checks SOTA ratio).
+- F5: 2D FLOOR_INVALIDATED excludes t_floor; R0 rescaled to practical axis.
+- B4: 3D FLOOR_INVALIDATED checks theoretical floor (or explicit empirical floor), NOT practical 450 GB/s.
+- R2-1: Splits `vs_base_ci` (vs R0) and `vs_prev_ci` (vs previous best); REGRESSION checks min < 0.99;
+      DONE_WALL reads ONLY `vs_prev_ci` + verified `dead_ends.jsonl` filtered by (id, gpu, floor_revision).
+- R2-2: Per-item `floor_revision` filtering so one target's floor bump never wipes sibling targets.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from kernel_sol_opt.gate import sha256_file
+from kernel_sol_opt.report import CLEARED_STATUSES, write_round_report
+from kernel_sol_opt.sol import compute_item_sol, load_gpu_specs, scale_theo_to_practical
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VALID_PROF_TOOLS = ("ncu", "nsys", "nsight")
+
+
+def _extract_profiler_evidence(item: dict[str, Any], strict: bool = True) -> tuple[bool, str, str, str | None]:
+    art = item.get("profiler_artifact")
+    if isinstance(art, dict):
+        tool = str(art.get("tool", "")).strip().lower()
+        path_s = str(art.get("path", "")).strip()
+        sha = str(art.get("sha256", "")).strip()
+        if any(k in tool for k in _VALID_PROF_TOOLS) and "compute-sanitizer" not in tool:
+            p = Path(path_s) if path_s else None
+            if p and p.is_file():
+                real_sha = sha256_file(p)
+                if sha and real_sha.lower() != sha.lower():
+                    return False, tool, f"artifact sha256 mismatch for {path_s}", None
+                return True, tool, str(art.get("summary") or f"{tool} {p.name} sha={real_sha[:12]}"), real_sha
+            if not strict and _SHA256_RE.match(sha) and path_s:
+                return True, tool, str(art.get("summary") or f"{tool} {path_s} sha={sha[:12]}"), sha
+        return False, tool or "none", "invalid or missing profiler_artifact", None
+
+    if strict:
+        return False, "none", "fail-closed mode requires profiler_artifact pointing to an existing local file", None
+
+    tool = str(item.get("profiler_tool", "")).strip().lower()
+    ev = str(item.get("profiler_evidence") or "").strip()
+    if "compute-sanitizer" in tool or "compute-sanitizer" in ev.lower():
+        return False, "compute-sanitizer", "compute-sanitizer is not a performance profiler", None
+    ok = any(k in (tool + " " + ev.lower()) for k in _VALID_PROF_TOOLS) and len(ev) >= 16
+    return ok, (tool or "ncu/nsys"), ev, None
+
+
+def _verify_judge_signoff(item: dict[str, Any], strict: bool = True) -> tuple[bool, str | None]:
+    sign_path = item.get("judge_signoff_path")
+    if sign_path:
+        p = Path(str(sign_path))
+        if not p.is_file():
+            return False, None
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return False, None
+        tid = str(item.get("id") or item.get("name"))
+        signed = bool(doc.get("signed", False))
+        verdict = str(doc.get("verdict", "")).upper()
+        id_ok = (not doc.get("target_id")) or str(doc.get("target_id")) == tid
+        if signed and id_ok and verdict in ("DONE_WALL", "WALL"):
+            return True, sha256_file(p)
+        return False, None
+    if strict:
+        return False, None
+    return bool(item.get("judge_signed", False)), None
+
+
+def _read_ci(ci_obj: Any, fallback_lo: Any = None, fallback_hi: Any = None) -> tuple[float | None, float | None]:
+    if isinstance(ci_obj, dict):
+        lo = ci_obj.get("lo", ci_obj.get("ci_lo"))
+        hi = ci_obj.get("hi", ci_obj.get("ci_hi"))
+        return (float(lo) if lo is not None else None, float(hi) if hi is not None else None)
+    return (float(fallback_lo) if fallback_lo is not None else None, float(fallback_hi) if fallback_hi is not None else None)
+
+
+def _load_verified_dead_ends(
+    dead_ends_path: Path | None,
+    target_id: str,
+    gpu_key: str,
+    floor_rev: int,
+    strict: bool,
+) -> list[tuple[str, float]]:
+    """Read verified dead-end hypotheses filtered strictly by (target_id, gpu, floor_revision) [R2-1]."""
+    if not dead_ends_path or not dead_ends_path.is_file():
+        return []
+    out: list[tuple[str, float]] = []
+    for line in dead_ends_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if str(rec.get("target_id")) != target_id or str(rec.get("gpu", "")).lower() != gpu_key:
+            continue
+        if int(rec.get("floor_revision", 1)) != floor_rev:
+            continue
+        hyp = str(rec.get("hypothesis_id") or "").strip()
+        if not hyp:
+            continue
+        has_prof, _, _, _ = _extract_profiler_evidence(rec, strict=strict)
+        if not has_prof:
+            continue
+        _, prev_hi = _read_ci(rec.get("vs_prev_ci"), rec.get("prev_ci_lo"), rec.get("prev_ci_hi"))
+        if prev_hi is None:
+            continue
+        out.append((hyp, (prev_hi - 1.0) * 100.0))
+    return out
+
+
+def _compute_history_stalled(
+    item: dict[str, Any],
+    item_history: list[dict[str, Any]],
+    dead_ends: list[tuple[str, float]],
+    wall_delta_pct: float,
+    min_distinct_hyps: int,
+    allow_self_reported: bool,
+) -> tuple[bool, list[str]]:
+    """Check wall stagnation ONLY via incremental `vs_prev_ci` across distinct hypotheses [R2-1, F3]."""
+    seen: set[str] = set()
+    attempts: list[tuple[str, float]] = []
+    prev_lat: float | None = None
+    prev_ratio: float | None = None
+
+    for entry in item_history:
+        hyp = str(entry.get("hypothesis_id") or "").strip()
+        lat = float(entry.get("lat_cur_us", 0.0))
+        ratio = entry.get("ratio_vs_practical_overlap", entry.get("ratio_vs_ideal_overlap"))
+        _, prev_hi = _read_ci(entry.get("vs_prev_ci"), entry.get("prev_ci_lo"), entry.get("prev_ci_hi"))
+
+        gain_ub: float | None = None
+        if prev_hi is not None:
+            gain_ub = (prev_hi - 1.0) * 100.0
+        elif entry.get("category") == "comm_3d" and prev_ratio and ratio:
+            gain_ub = (float(prev_ratio) - float(ratio)) / float(prev_ratio) * 100.0
+        elif prev_lat and prev_lat > 0 and lat > 0:
+            gain_ub = (prev_lat - lat) / prev_lat * 100.0
+
+        if hyp and gain_ub is not None and hyp not in seen:
+            seen.add(hyp)
+            attempts.append((hyp, gain_ub))
+        if lat > 0:
+            prev_lat = lat
+        if ratio is not None:
+            prev_ratio = float(ratio)
+
+    for hyp, gain_ub in dead_ends:
+        if hyp not in seen:
+            seen.add(hyp)
+            attempts.append((hyp, gain_ub))
+
+    if allow_self_reported:
+        for hrec in item.get("hypothesis_history", []):
+            hyp = str(hrec.get("hypothesis_id") or "").strip()
+            if not hyp or hyp in seen:
+                continue
+            _, prev_hi = _read_ci(hrec.get("vs_prev_ci"), hrec.get("prev_ci_lo"), hrec.get("prev_ci_hi"))
+            g = (prev_hi - 1.0) * 100.0 if prev_hi is not None else hrec.get("gain_ub_pct")
+            if g is not None:
+                seen.add(hyp)
+                attempts.append((hyp, float(g)))
+
+    if len(attempts) < min_distinct_hyps:
+        return False, [h for h, _ in attempts]
+    recent = attempts[-min_distinct_hyps:]
+    return all(g < wall_delta_pct for _, g in recent), [h for h, _ in recent]
+
+
+def _budget_or_continue(
+    item: dict[str, Any],
+    priority: str,
+    has_prof: bool,
+    prof_tool: str,
+    msg: str,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    budget_max = item.get("budget_accept_rounds")
+    budget_used = int(item.get("budget_used_rounds", 0))
+    if item.get("route_accepted"):
+        budget_used += 1
+    meta = {**meta, "budget_used_rounds": budget_used, "budget_accept_rounds": budget_max}
+    if budget_max is not None and budget_used >= int(budget_max):
+        if priority == "P0":
+            return {
+                "status": "BUDGET_ESCALATE",
+                "reason": f"P0 target reached ACCEPT budget ({budget_used}/{budget_max}); human confirmation required. ({msg})",
+                **meta,
+            }
+        return {
+            "status": "DONE_BUDGET",
+            "reason": f"{priority} target reached ACCEPT budget ({budget_used}/{budget_max}); retiring best verified version.",
+            **meta,
+        }
+    return {
+        "status": "OPEN",
+        "reason": f"{msg}" + (f" [Profiler:{prof_tool}]" if has_prof else " [run ncu/nsys]"),
+        **meta,
+    }
+
+
+def evaluate_item(
+    item: dict[str, Any],
+    gpu_spec: dict[str, Any],
+    thresholds: dict[str, Any],
+    item_history: list[dict[str, Any]],
+    dead_ends: list[tuple[str, float]],
+    e2e_gain_floor_pct: float = 0.3,
+    strict: bool = True,
+    allow_self_reported: bool = False,
+) -> dict[str, Any]:
+    cat = str(item.get("category", "single_2d"))
+    track = str(item.get("track", "forward_0ulp"))
+    priority = str(item.get("priority", "P1")).upper()
+    e2e_share = max(1e-4, float(item.get("e2e_share", 0.1)))
+    floor_rev = int(item.get("floor_revision", 1))
+
+    lat_base = float(item.get("lat_base_us", 0.0))
+    lat_cur = float(item.get("lat_cur_us", 0.0))
+    speedup = (lat_base / lat_cur) if (lat_base > 0 and lat_cur > 0) else float(item.get("speedup", 1.0))
+
+    base_lo, base_hi = _read_ci(item.get("vs_base_ci"), item.get("ci_lo"), item.get("ci_hi"))
+    prev_lo, prev_hi = _read_ci(item.get("vs_prev_ci"), item.get("prev_ci_lo"), item.get("prev_ci_hi"))
+
+    if item.get("blocked_external"):
+        bev = str(item.get("blocker_evidence") or "").strip()
+        if len(bev) >= 16:
+            return {
+                "status": "BLOCKED_EXTERNAL",
+                "reason": f"Verified external blocker: {bev}",
+                "speedup": speedup,
+                "floor_revision": floor_rev,
+                "blocker_evidence": bev,
+            }
+
+    computed = compute_item_sol(item, gpu_spec)
+    t_floor_us = float(computed["t_floor_us"] or gpu_spec["latency_floor_us"]["simple"])
+
+    if cat == "comm_3d":
+        ratio_prac = computed["ratio_vs_practical_overlap"]
+        if ratio_prac is None and item.get("ratio_vs_practical_overlap") is not None:
+            ratio_prac = float(item["ratio_vs_practical_overlap"])
+        elif ratio_prac is None and item.get("ratio_vs_ideal_overlap") is not None:
+            ratio_prac = float(item["ratio_vs_ideal_overlap"])
+        ratio_theo = computed["ratio_vs_theo_floor"]
+        if ratio_theo is None and item.get("ratio_vs_theo_floor") is not None:
+            ratio_theo = float(item["ratio_vs_theo_floor"])
+        sol_theo, sol_prac = None, None
+    else:
+        ratio_prac, ratio_theo = None, None
+        if computed["sol_theo_pct"] is not None and computed["sol_practical_pct"] is not None:
+            sol_theo = float(computed["sol_theo_pct"])
+            sol_prac = float(computed["sol_practical_pct"])
+        else:
+            sol_theo = float(item.get("sol_theo_pct", item.get("sol_cur_pct", 0.0)))
+            sol_prac = (
+                float(item["sol_practical_pct"])
+                if item.get("sol_practical_pct") is not None
+                else scale_theo_to_practical(item, gpu_spec, sol_theo)
+            )
+
+    common_meta: dict[str, Any] = {
+        "speedup": round(speedup, 4),
+        "lat_base_us": lat_base,
+        "lat_cur_us": lat_cur,
+        "ai": item.get("ai"),
+        "tf": item.get("tf"),
+        "sol_theo_pct": round(sol_theo, 2) if sol_theo is not None else None,
+        "sol_practical_pct": round(sol_prac, 2) if sol_prac is not None else None,
+        "ratio_vs_practical_overlap": round(ratio_prac, 4) if ratio_prac is not None else None,
+        "ratio_vs_theo_floor": round(ratio_theo, 4) if ratio_theo is not None else None,
+        "vs_base_ci": {"lo": base_lo, "hi": base_hi} if base_hi is not None else None,
+        "vs_prev_ci": {"lo": prev_lo, "hi": prev_hi} if prev_hi is not None else None,
+        "floor_revision": floor_rev,
+        "hypothesis_id": item.get("hypothesis_id"),
+        "route_accepted": bool(item.get("route_accepted", False)),
+        "priority": priority,
+        "e2e_share": e2e_share,
+    }
+
+    # 1. TOP INTERCEPT: FLOOR_INVALIDATED (EXIT=4) [F5, B4]
+    floor_2d_lim = float(thresholds.get("floor_invalidated_2d_theo_pct", 100.5))
+    floor_3d_lim = float(thresholds.get("floor_invalidated_3d_ci_hi", 0.995))
+    if cat == "comm_3d" and ratio_theo is not None:
+        r_ci_hi = float(item["ratio_theo_ci_hi"]) if item.get("ratio_theo_ci_hi") is not None else ratio_theo
+        if r_ci_hi < floor_3d_lim:
+            return {
+                "status": "FLOOR_INVALIDATED",
+                "reason": f"3D ratio vs theoretical floor {ratio_theo:.3f}x (CI_hi={r_ci_hi:.3f} < {floor_3d_lim}) broke physical floor; bump floor_revision.",
+                **common_meta,
+            }
+    elif cat != "comm_3d" and sol_theo is not None and sol_theo > floor_2d_lim:
+        return {
+            "status": "FLOOR_INVALIDATED",
+            "reason": f"2D theoretical SOL {sol_theo:.1f}% > {floor_2d_lim:.1f}% (impossible on chip peak); audit FLOP/byte accounting.",
+            **common_meta,
+        }
+
+    # 2. HARD REGRESSION (checks BOTH vs R0 and vs previous best [R2-1])
+    reg_lim = float(thresholds.get("regression_ci_hi", 0.99))
+    ci_hi_candidates = [x for x in (base_hi, prev_hi) if x is not None]
+    if ci_hi_candidates:
+        is_reg = min(ci_hi_candidates) < reg_lim
+    else:
+        is_reg = speedup < 0.97
+    if is_reg:
+        return {
+            "status": "REGRESSION",
+            "reason": f"Measured regression (speedup={speedup:.3f}x, base_hi={base_hi}, prev_hi={prev_hi} < {reg_lim})",
+            **common_meta,
+        }
+
+    has_prof, prof_tool, _, prof_sha = _extract_profiler_evidence(item, strict=strict)
+    has_judge, judge_sha = _verify_judge_signoff(item, strict=strict)
+    base_wall_gain = float(thresholds.get("wall_base_gain_floor_pct", 1.5))
+    min_hyps = int(thresholds.get("wall_min_distinct_hypotheses", 2))
+    wall_delta = max(base_wall_gain, e2e_gain_floor_pct / e2e_share)
+    stalled, distinct_hyps = _compute_history_stalled(
+        item,
+        item_history,
+        dead_ends,
+        wall_delta_pct=wall_delta,
+        min_distinct_hyps=min_hyps,
+        allow_self_reported=allow_self_reported,
+    )
+    common_meta.update(
+        {
+            "profiler_artifact_sha": prof_sha,
+            "judge_signoff_sha": judge_sha,
+            "distinct_hypotheses": distinct_hyps,
+            "wall_delta_pct": round(wall_delta, 2),
+        }
+    )
+
+    # 3. 3D comm_3d evaluation (practical ceiling for DONE_SOL)
+    if cat == "comm_3d":
+        if ratio_prac is None:
+            return {"status": "OPEN", "reason": "3D overlap not measured yet; run multi-GPU bench + nsys.", **common_meta}
+        comm_mode = str(item.get("comm_mode", "ce_sharp")).lower()
+        ch = thresholds.get("comm_hybrid", {})
+        target_ratio = float(ch.get("max_ratio_sm_only", 1.05) if comm_mode == "sm_only" else ch.get("max_ratio_ce_sharp", 1.03))
+        if ratio_prac <= target_ratio:
+            if has_prof:
+                return {
+                    "status": "DONE_SOL",
+                    "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x ({comm_mode}) with Profiler[{prof_tool}] verified.",
+                    **common_meta,
+                }
+            return {
+                "status": "PROFILE_DEEP_DIVE",
+                "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, missing verified nsys/ncu artifact.",
+                **common_meta,
+            }
+        if stalled and has_prof and has_judge:
+            return {
+                "status": "DONE_WALL",
+                "reason": f"3D physical wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%, Profiler[{prof_tool}]).",
+                **common_meta,
+            }
+        return _budget_or_continue(item, priority, has_prof, prof_tool, f"3D overlap {ratio_prac:.2f}x > {target_ratio:.2f}x", common_meta)
+
+    # 4. 2D evaluation (practical_* hardware ceiling + SOTA floor)
+    phys_prac_line = float(item.get("physical_sol_practical_pct", thresholds.get("physical_sol_practical_pct", 92.0)))
+    lat_max_ratio = float(thresholds.get("small_m_latency_max_ratio", 1.15))
+    oss_ratio = item.get("ratio_vs_oss_sota")
+    max_tax = 1.05 if track == "forward_0ulp" else 1.00
+    sota_required = bool(item.get("sota_required", False))
+    if oss_ratio is None:
+        oss_ok = not sota_required
+    else:
+        oss_ok = float(oss_ratio) <= max_tax
+
+    if item.get("small_m_latency", False):
+        if lat_cur > 0 and lat_cur <= t_floor_us * lat_max_ratio and oss_ok:
+            if has_prof:
+                return {"status": "DONE_SOL", "reason": f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor with Profiler[{prof_tool}].", **common_meta}
+            return {"status": "PROFILE_DEEP_DIVE", "reason": "Small-M within latency floor, missing verified ncu artifact.", **common_meta}
+        if stalled and has_prof and has_judge:
+            return {"status": "DONE_WALL", "reason": f"Small-M latency wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%).", **common_meta}
+        return _budget_or_continue(item, priority, has_prof, prof_tool, f"Small-M {lat_cur:.1f} us > {lat_max_ratio:.2f}x floor", common_meta)
+
+    assert sol_prac is not None
+    if sol_prac >= phys_prac_line and oss_ok:
+        if has_prof:
+            return {
+                "status": "DONE_SOL",
+                "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}% (theo {sol_theo:.1f}%) with Profiler[{prof_tool}] verified.",
+                **common_meta,
+            }
+        return {"status": "PROFILE_DEEP_DIVE", "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, missing verified ncu artifact.", **common_meta}
+
+    if stalled and has_prof and has_judge:
+        return {
+            "status": "DONE_WALL",
+            "reason": f"Physical wall signed (practical {sol_prac:.1f}%, {len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%).",
+            **common_meta,
+        }
+
+    gap = max(0.0, phys_prac_line - sol_prac)
+    extra = "" if oss_ok else (" & missing required ratio_vs_oss_sota" if oss_ratio is None else f" & slower than SOTA ({float(oss_ratio):.2f}x > {max_tax:.2f}x)")
+    return _budget_or_continue(item, priority, has_prof, prof_tool, f"Practical SOL {sol_prac:.1f}%, {gap:.1f}% below {phys_prac_line:.0f}% roof{extra}", common_meta)
+
+
+def _r0_practical_sol(item: dict[str, Any], gpu_spec: dict[str, Any]) -> float | None:
+    """Compute R0 on the SAME practical axis as R1+ (fixes F5 fake jump)."""
+    lat_base = float(item.get("lat_base_us", 0.0))
+    if lat_base > 0 and (float(item.get("flops", 0.0)) > 0 or float(item.get("bytes_fused", item.get("bytes", 0.0))) > 0):
+        c0 = compute_item_sol(item, gpu_spec, lat_override_us=lat_base)
+        if c0["sol_practical_pct"] is not None:
+            return round(float(c0["sol_practical_pct"]), 2)
+    if item.get("sol_base_practical_pct") is not None:
+        return round(float(item["sol_base_practical_pct"]), 2)
+    if item.get("sol_base_pct") is not None:
+        return round(scale_theo_to_practical(item, gpu_spec, float(item["sol_base_pct"])), 2)
+    return None
+
+
+def _r0_ratio(item: dict[str, Any], gpu_spec: dict[str, Any]) -> float | None:
+    lat_base = float(item.get("lat_base_us", 0.0))
+    if lat_base > 0:
+        c0 = compute_item_sol(item, gpu_spec, lat_override_us=lat_base)
+        if c0["ratio_vs_practical_overlap"] is not None:
+            return round(float(c0["ratio_vs_practical_overlap"]), 4)
+    for k in ("ratio_base", "ratio_base_vs_ideal"):
+        if item.get(k) is not None:
+            return round(float(item[k]), 4)
+    return None
+
+
+def judge_round(
+    round_doc: dict[str, Any],
+    input_path: Path | str,
+    window_cfg: dict[str, Any],
+    out_dir: Path,
+    state_doc: dict[str, Any] | None = None,
+    specs_overlay: Path | str | None = None,
+    dead_ends_path: Path | None = None,
+    live_dir: Path | None = None,
+    strict: bool = True,
+    render_png: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a round against window contract + durable state ledger (returns summary + exit_code)."""
+    specs = load_gpu_specs(overlay_path=specs_overlay)
+    gpu_key = str(round_doc["gpu"]).lower()
+    if gpu_key not in specs["gpus"]:
+        raise KeyError(f"Unknown GPU '{gpu_key}'")
+    gpu_spec = specs["gpus"][gpu_key]
+    thresholds = specs["stopping_thresholds"]
+    round_idx = int(round_doc.get("round", 1))
+    e2e_floor = float(window_cfg.get("e2e_gain_floor_pct", 0.3))
+    window_tag = str(window_cfg["tag"])
+
+    # Index contract targets scoped to this GPU
+    contract_targets: dict[str, dict[str, Any]] = {}
+    for t in window_cfg.get("targets", []):
+        t_gpus = [str(g).lower() for g in (t.get("gpus") or window_cfg.get("gpus") or [])]
+        if gpu_key in t_gpus:
+            contract_targets[str(t["id"])] = dict(t)
+
+    # Index existing state matrix & round ledger for this GPU
+    matrix = (state_doc or {}).get("target_matrix", {})
+    round_ledger = (state_doc or {}).get("round_ledger", [])
+
+    # Build per-(target_id, floor_revision) history from ledger input files [F2, R2-2]
+    history_by_key: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for rec in round_ledger:
+        if str(rec.get("gpu", "")).lower() != gpu_key:
+            continue
+        ip = rec.get("input_path")
+        if not ip or not Path(str(ip)).is_file():
+            continue
+        try:
+            prev_doc = json.loads(Path(str(ip)).read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for pit in prev_doc.get("items", []):
+            pid = str(pit.get("id") or pit.get("name"))
+            frev = int(pit.get("floor_revision", prev_doc.get("floor_revision", 1)))
+            history_by_key.setdefault((pid, frev), []).append(pit)
+
+    submitted: dict[str, dict[str, Any]] = {}
+    for raw_it in round_doc.get("items", []):
+        tid = str(raw_it.get("id") or raw_it.get("name"))
+        submitted[tid] = dict(raw_it)
+
+    # Validate completeness: every ACTIVE / REOPEN target MUST be reported; QUEUED / LOCKED / BLOCKED may be omitted [F2]
+    missing_active: list[str] = []
+    for tid in contract_targets:
+        mkey = f"{tid}::{gpu_key}"
+        mrec = matrix.get(mkey)
+        st = str(mrec["status"]) if mrec else "ACTIVE"
+        if st in ("ACTIVE", "REOPEN") and tid not in submitted:
+            missing_active.append(tid)
+
+    if missing_active:
+        return {
+            "exit_code": 3,
+            "verdict": "REJECT_INCOMPLETE_REPORT",
+            "gpu": gpu_key,
+            "round": round_idx,
+            "window_tag": window_tag,
+            "input_path": str(Path(input_path).resolve()),
+            "missing_targets": missing_active,
+            "items": [],
+        }
+
+    items_eval: list[dict[str, Any]] = []
+    has_ledger = state_doc is not None
+
+    for tid, tcfg in contract_targets.items():
+        mkey = f"{tid}::{gpu_key}"
+        mrec = matrix.get(mkey) or {}
+        mstat = str(mrec.get("status", "ACTIVE"))
+
+        # Inherit untouched LOCKED / BLOCKED_EXTERNAL targets from state [F2]
+        if tid not in submitted:
+            if mstat == "LOCKED":
+                items_eval.append(
+                    {
+                        "id": tid,
+                        "name": str(tcfg.get("name") or tid),
+                        "category": str(tcfg.get("category", "single_2d")),
+                        "status": str(mrec.get("judge_status") or "DONE_SOL"),
+                        "reason": "Inherited LOCKED target from durable state",
+                        "speedup": float(mrec.get("best_speedup", 1.0)),
+                        "sol_practical_pct": mrec.get("best_sol_practical_pct"),
+                        "ratio_vs_practical_overlap": mrec.get("best_ratio"),
+                        "floor_revision": int(mrec.get("floor_revision", 1)),
+                        "inherited": True,
+                        "trajectory": mrec.get("trajectory", []),
+                    }
+                )
+            elif mstat == "BLOCKED_EXTERNAL":
+                items_eval.append(
+                    {
+                        "id": tid,
+                        "name": str(tcfg.get("name") or tid),
+                        "category": str(tcfg.get("category", "single_2d")),
+                        "status": "BLOCKED_EXTERNAL",
+                        "reason": str(mrec.get("blocker_evidence") or "External blocker"),
+                        "speedup": float(mrec.get("best_speedup", 1.0)),
+                        "floor_revision": int(mrec.get("floor_revision", 1)),
+                        "inherited": True,
+                        "trajectory": mrec.get("trajectory", []),
+                    }
+                )
+            # QUEUED / R0_PENDING omitted from round submission stay untouched!
+            continue
+
+        # Merge contract metadata + state floor_revision & budget into submitted item [F2]
+        merged = {**tcfg, **submitted[tid]}
+        merged["id"] = tid
+        merged["name"] = str(merged.get("name") or tcfg.get("name") or tid)
+        merged["floor_revision"] = int(submitted[tid].get("floor_revision", mrec.get("floor_revision", round_doc.get("floor_revision", 1))))
+        if "budget_used_rounds" not in submitted[tid] and mrec:
+            merged["budget_used_rounds"] = int(mrec.get("budget_used_rounds", 0))
+
+        frev = int(merged["floor_revision"])
+        hist = list(history_by_key.get((tid, frev), [])) + [merged]
+        dead_ends = _load_verified_dead_ends(dead_ends_path, tid, gpu_key, frev, strict=strict)
+
+        ev = evaluate_item(
+            merged,
+            gpu_spec,
+            thresholds,
+            item_history=hist,
+            dead_ends=dead_ends,
+            e2e_gain_floor_pct=e2e_floor,
+            strict=strict,
+            allow_self_reported=(not has_ledger and not strict),
+        )
+
+        # Build clean practical-axis trajectory R0 -> R1..RN [F5]
+        traj: list[dict[str, Any]] = []
+        if merged.get("category") == "comm_3d":
+            r0_r = _r0_ratio(merged, gpu_spec)
+            if r0_r is not None:
+                traj.append({"label": "R0", "ratio": r0_r})
+            for idx, h in enumerate(hist, start=1):
+                c = compute_item_sol(h, gpu_spec)
+                rr = c["ratio_vs_practical_overlap"] or h.get("ratio_vs_practical_overlap") or h.get("ratio_vs_ideal_overlap")
+                if rr is not None:
+                    traj.append({"label": f"R{idx}", "ratio": round(float(rr), 4)})
+            ev["ratio_base"] = r0_r
+        else:
+            r0_s = _r0_practical_sol(merged, gpu_spec)
+            if r0_s is not None:
+                traj.append({"label": "R0", "sol_practical_pct": r0_s, "ai": merged.get("ai")})
+            for idx, h in enumerate(hist, start=1):
+                c = compute_item_sol(h, gpu_spec)
+                sp = c["sol_practical_pct"]
+                if sp is None:
+                    sp = h.get("sol_practical_pct")
+                if sp is None and h.get("sol_theo_pct") is not None:
+                    sp = scale_theo_to_practical(merged, gpu_spec, float(h["sol_theo_pct"]))
+                if sp is not None:
+                    traj.append({"label": f"R{idx}", "sol_practical_pct": round(float(sp), 2), "ai": h.get("ai", merged.get("ai")), "tf": h.get("tf")})
+
+        items_eval.append({"id": tid, "name": merged["name"], "category": merged["category"], "trajectory": traj, **ev})
+
+    # Determine overall round verdict & exit code
+    statuses = [it["status"] for it in items_eval]
+    has_queued_remaining = any(
+        str((matrix.get(f"{tid}::{gpu_key}") or {}).get("status", "ACTIVE")) in ("QUEUED", "R0_PENDING")
+        and tid not in submitted
+        for tid in contract_targets
+    )
+    if "FLOOR_INVALIDATED" in statuses:
+        verdict, exit_code = "FLOOR_INVALIDATED", 4
+    elif items_eval and all(s in CLEARED_STATUSES for s in statuses) and not has_queued_remaining:
+        verdict, exit_code = "ALLOW_STOP", 0
+    else:
+        verdict, exit_code = "CONTINUE_NEXT_ROUND", 2
+
+    artifacts = write_round_report(gpu_key, gpu_spec, round_idx, items_eval, verdict, out_dir, render_png=render_png)
+    summary = {
+        "exit_code": exit_code,
+        "verdict": verdict,
+        "gpu": gpu_key,
+        "round": round_idx,
+        "window_tag": window_tag,
+        "input_path": str(Path(input_path).resolve()),
+        "cleared": sum(1 for s in statuses if s in CLEARED_STATUSES),
+        "total_evaluated": len(items_eval),
+        "total_scoped": len(contract_targets),
+        "artifacts": artifacts,
+        "items": items_eval,
+    }
+    summary_path = out_dir / f"{gpu_key}_r{round_idx}_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary["summary_path"] = str(summary_path)
+
+    if live_dir is not None:
+        win_live = live_dir / window_tag
+        win_live.mkdir(parents=True, exist_ok=True)
+        (win_live / f"{gpu_key}_latest_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    return summary

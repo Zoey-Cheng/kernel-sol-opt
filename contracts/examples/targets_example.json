@@ -1,7 +1,0 @@
-{
-  "window": "example_b200",
-  "required_targets": [
-    {"id": "bf16_moe", "name": "BF16 MoE 32K"},
-    {"id": "moe_ep8", "name": "8xB200 MoE+EP8"}
-  ]
-}

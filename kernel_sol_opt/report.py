@@ -1,0 +1,336 @@
+"""Visual Roofline report & live board renderer (flat palette, strictly NO green, zero Node/Playwright [F6, F7])."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+# Restrained flat palette (strictly NO green)
+SERIES_COLORS = ["#534AB7", "#D85A30", "#185FA5", "#D4537E", "#D97706", "#5F5E5A"]
+CLEARED_STATUSES = {"DONE_SOL", "DONE_WALL", "DONE_BUDGET", "BLOCKED_EXTERNAL"}
+
+
+def _status_badge_class(status: str) -> str:
+    if status in ("DONE_SOL", "DONE_WALL", "DONE_BUDGET"):
+        return "b-done"
+    if status == "BLOCKED_EXTERNAL":
+        return "b-wait"
+    if status in ("REGRESSION", "FLOOR_INVALIDATED", "BUDGET_ESCALATE"):
+        return "b-err"
+    if status in ("PROFILE_DEEP_DIVE", "R0_PENDING"):
+        return "b-warn"
+    return "b-open"
+
+
+def find_headless_browser() -> str | None:
+    """Discover Chrome/Chromium across Linux and macOS without Node or Playwright [F6]."""
+    env_bin = os.environ.get("KSO_CHROME_PATH") or os.environ.get("KERNEL_SOL_CHROME_PATH")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if mac_chrome.is_file():
+        return str(mac_chrome)
+    return None
+
+
+def render_png_from_html(html_path: Path, png_path: Path, width: int = 960, height: int = 860) -> dict[str, Any]:
+    """Render HTML to 2x PNG via native headless Chrome/Chromium; degrade gracefully if unavailable."""
+    browser = find_headless_browser()
+    if not browser:
+        return {"rendered": False, "png": None, "reason": "No Chrome/Chromium binary found (SVG/HTML still emitted)"}
+    cmd = [
+        browser,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--hide-scrollbars",
+        f"--window-size={width},{height}",
+        "--force-device-scale-factor=2",
+        f"--screenshot={png_path.resolve()}",
+        html_path.resolve().as_uri(),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode == 0 and png_path.is_file() and png_path.stat().st_size > 0:
+            return {"rendered": True, "png": str(png_path), "browser": browser}
+        return {"rendered": False, "png": None, "reason": f"browser exit {proc.returncode}: {proc.stderr[:160]}"}
+    except Exception as exc:
+        return {"rendered": False, "png": None, "reason": str(exc)}
+
+
+def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[dict[str, Any]]) -> str:
+    """Build standalone 2D practical-axis Roofline SVG with R0->RN trajectories (zero green)."""
+    W, H = 860, 320
+    pl, pr, pt, pb = 62, 24, 34, 42
+    pw, ph = W - pl - pr, H - pt - pb
+
+    hbm_prac = float(gpu_spec.get("hbm_bw_practical_tb_s", gpu_spec["hbm_bw_tb_s"]))
+    bf16_prac = float(gpu_spec.get("bf16_tc_practical_tflops", gpu_spec["bf16_tc_tflops"]))
+    fp8_prac = float(gpu_spec.get("fp8_tc_practical_tflops", gpu_spec["fp8_tc_tflops"]))
+
+    ai_min, ai_max = 1.0, 2000.0
+    tf_min, tf_max = 1.0, max(fp8_prac * 1.25, 200.0)
+
+    def sx(ai: float) -> float:
+        a = max(ai_min, min(ai_max, max(ai, 1e-3)))
+        return pl + pw * (math.log10(a) - math.log10(ai_min)) / (math.log10(ai_max) - math.log10(ai_min))
+
+    def sy(tf: float) -> float:
+        t = max(tf_min, min(tf_max, max(tf, 1e-3)))
+        return pt + ph * (1.0 - (math.log10(t) - math.log10(tf_min)) / (math.log10(tf_max) - math.log10(tf_min)))
+
+    # Practical BF16 & FP8 roof polylines
+    def roof_pts(peak_tf: float) -> str:
+        ridge = peak_tf / max(hbm_prac, 1e-6)
+        pts = [(ai_min, min(peak_tf, ai_min * hbm_prac)), (ridge, peak_tf), (ai_max, peak_tf)]
+        return " ".join(f"{sx(a):.1f},{sy(t):.1f}" for a, t in pts)
+
+    grid_lines = []
+    for a in (1, 10, 100, 1000):
+        x = sx(a)
+        grid_lines.append(f'<line x1="{x:.1f}" y1="{pt}" x2="{x:.1f}" y2="{pt+ph}" stroke="#E7E5DF" stroke-width="1"/>')
+        grid_lines.append(f'<text x="{x:.1f}" y="{pt+ph+16}" font-size="10.5" fill="#5F5E5A" text-anchor="middle">{a}</text>')
+    for t in (1, 10, 100, 1000, 4000):
+        if t <= tf_max:
+            y = sy(t)
+            grid_lines.append(f'<line x1="{pl}" y1="{y:.1f}" x2="{pl+pw}" y2="{y:.1f}" stroke="#E7E5DF" stroke-width="1"/>')
+            grid_lines.append(f'<text x="{pl-8}" y="{y+3.5:.1f}" font-size="10.5" fill="#5F5E5A" text-anchor="end">{t}</text>')
+
+    series_elems = []
+    two_d = [it for it in items if it.get("category") != "comm_3d"]
+    for idx, it in enumerate(two_d):
+        col = SERIES_COLORS[idx % len(SERIES_COLORS)]
+        traj = it.get("trajectory", [])
+        coords = []
+        for p in traj:
+            ai = float(p.get("ai") or it.get("ai") or 10.0)
+            tf = float(p.get("tf") or 0.0)
+            if tf <= 0 and p.get("sol_practical_pct"):
+                prec = str(it.get("precision", "bf16")).lower()
+                roof_at_ai = min(fp8_prac if prec == "fp8" else bf16_prac, ai * hbm_prac)
+                tf = roof_at_ai * (float(p["sol_practical_pct"]) / 100.0)
+            if tf > 0:
+                coords.append((sx(ai), sy(tf), str(p.get("label", ""))))
+        if len(coords) >= 2:
+            pstr = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in coords)
+            series_elems.append(f'<polyline points="{pstr}" fill="none" stroke="{col}" stroke-width="2" stroke-linecap="round"/>')
+        for j, (x, y, lbl) in enumerate(coords):
+            r = 4.8 if j == len(coords) - 1 else 3.0
+            fill = col if j == len(coords) - 1 else "#FAF9F5"
+            series_elems.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{fill}" stroke="{col}" stroke-width="1.6"/>')
+            if j == len(coords) - 1:
+                sol_s = f"{it.get('sol_practical_pct', 0.0):.0f}%"
+                series_elems.append(
+                    f'<text x="{x+7:.1f}" y="{y-4:.1f}" font-size="10.5" font-weight="500" fill="{col}">{it["name"]} ({sol_s})</text>'
+                )
+
+    return f"""<svg viewBox="0 0 {W} {H}" width="{W}" height="{H}" xmlns="http://www.w3.org/2000/svg">
+  <rect width="{W}" height="{H}" fill="#FAF9F5" rx="8"/>
+  <text x="{pl}" y="20" font-size="12.5" font-weight="500" fill="#1F1E1D">{gpu_key.upper()} 2D Practical Roofline (HBM {hbm_prac:.2f} TB/s · BF16 {bf16_prac:.0f} / FP8 {fp8_prac:.0f} TF/s)</text>
+  {''.join(grid_lines)}
+  <polyline points="{roof_pts(fp8_prac)}" fill="none" stroke="#534AB7" stroke-width="1.6" stroke-dasharray="5 3"/>
+  <polyline points="{roof_pts(bf16_prac)}" fill="none" stroke="#185FA5" stroke-width="1.8"/>
+  <text x="{pl+pw-4}" y="{sy(fp8_prac)-5:.1f}" font-size="10" fill="#534AB7" text-anchor="end">FP8 practical roof ({fp8_prac:.0f} TF/s)</text>
+  <text x="{pl+pw-4}" y="{sy(bf16_prac)-5:.1f}" font-size="10" fill="#185FA5" text-anchor="end">BF16 practical roof ({bf16_prac:.0f} TF/s)</text>
+  {''.join(series_elems)}
+  <text x="{pl + pw/2:.1f}" y="{H-8}" font-size="11" fill="#5F5E5A" text-anchor="middle">Arithmetic Intensity (FLOPs / Byte)</text>
+  <text x="16" y="{pt + ph/2:.1f}" font-size="11" fill="#5F5E5A" text-anchor="middle" transform="rotate(-90 16 {pt + ph/2:.1f})">Achieved TF/s</text>
+</svg>"""
+
+
+def build_3d_overlap_svg(gpu_key: str, items: list[dict[str, Any]]) -> str:
+    """Clean 3-bar overlap chart for 3D multi-GPU comm/hybrid kernels (no-overlap vs measured vs ideal floor)."""
+    comm_items = [it for it in items if it.get("category") == "comm_3d"]
+    if not comm_items:
+        return ""
+    row_h = 56
+    W, H = 860, 44 + len(comm_items) * row_h
+    bars = []
+    for i, it in enumerate(comm_items):
+        y = 38 + i * row_h
+        r_cur = float(it.get("ratio_vs_practical_overlap") or 0.0)
+        r_base = float(it.get("ratio_base") or max(r_cur, 1.0))
+        max_r = max(2.0, r_base * 1.1, r_cur * 1.1)
+        bw = 460.0
+        x0 = 230.0
+        w_base = bw * min(1.0, r_base / max_r)
+        w_cur = bw * min(1.0, r_cur / max_r)
+        w_ideal = bw * min(1.0, 1.0 / max_r)
+        col = SERIES_COLORS[i % len(SERIES_COLORS)]
+        bars.append(
+            f'<text x="16" y="{y+18}" font-size="11.5" font-weight="500" fill="#1F1E1D">{it["name"]}</text>'
+            f'<text x="16" y="{y+34}" font-size="10" fill="#5F5E5A">{it["status"]} · {it.get("speedup", 1.0):.2f}x</text>'
+            f'<rect x="{x0}" y="{y+6}" width="{w_base:.1f}" height="10" rx="3" fill="#D3D1C7"/>'
+            f'<rect x="{x0}" y="{y+20}" width="{w_cur:.1f}" height="14" rx="3" fill="{col}" fill-opacity="0.82"/>'
+            f'<line x1="{x0+w_ideal:.1f}" y1="{y+2}" x2="{x0+w_ideal:.1f}" y2="{y+40}" stroke="#993C1D" stroke-width="1.5" stroke-dasharray="4 3"/>'
+            f'<text x="{x0+bw+12}" y="{y+28}" font-size="11" fill="#1F1E1D">cur {r_cur:.2f}x (R0 {r_base:.2f}x)</text>'
+        )
+    return f"""<svg viewBox="0 0 {W} {H}" width="{W}" height="{H}" xmlns="http://www.w3.org/2000/svg">
+  <rect width="{W}" height="{H}" fill="#FAF9F5" rx="8"/>
+  <text x="16" y="22" font-size="12.5" font-weight="500" fill="#1F1E1D">{gpu_key.upper()} 3D Multi-GPU Overlap (Gray=R0 · Color=Current · Dashed=1.00x Ideal Floor)</text>
+  {''.join(bars)}
+</svg>"""
+
+
+def write_round_report(
+    gpu_key: str,
+    gpu_spec: dict[str, Any],
+    round_idx: int,
+    items_eval: list[dict[str, Any]],
+    verdict: str,
+    out_dir: Path,
+    render_png: bool = False,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cleared = sum(1 for it in items_eval if it["status"] in CLEARED_STATUSES)
+    total = len(items_eval)
+    svg_2d = build_2d_roofline_svg(gpu_key, gpu_spec, items_eval)
+    svg_3d = build_3d_overlap_svg(gpu_key, items_eval)
+
+    svg_path = out_dir / f"{gpu_key}_r{round_idx}_roofline.svg"
+    svg_path.write_text(svg_2d if any(it.get("category") != "comm_3d" for it in items_eval) else svg_3d, encoding="utf-8")
+
+    rows = []
+    for it in items_eval:
+        sc = _status_badge_class(it["status"])
+        if it.get("category") == "comm_3d":
+            metric = f"{it.get('ratio_vs_practical_overlap', 0.0):.2f}x ideal" if it.get("ratio_vs_practical_overlap") else "pending"
+        else:
+            metric = f"{it.get('sol_practical_pct', 0.0):.1f}% prac (theo {it.get('sol_theo_pct', 0.0):.1f}%)"
+        rows.append(
+            f'<tr><td>{it["name"]}</td><td>{metric}</td><td>{float(it.get("speedup", 1.0)):.2f}x</td>'
+            f'<td><span class="b {sc}">{it["status"]}</span></td><td>{it.get("reason", "")}</td></tr>'
+        )
+
+    vc = "b-done" if verdict == "ALLOW_STOP" else ("b-err" if verdict == "FLOOR_INVALIDATED" else "b-open")
+    html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{gpu_key.upper()} Round {round_idx} Roofline Judge</title>
+<style>
+  body{{margin:0;padding:14px;background:#FAF9F5;color:#1F1E1D;font-family:-apple-system,BlinkMacSystemFont,sans-serif;}}
+  .wrap{{max-width:900px;margin:0 auto;display:flex;flex-direction:column;gap:10px;}}
+  .hd{{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;}}
+  .hd h1{{margin:0;font-size:15.5px;font-weight:500;}}
+  .card{{background:#FFF;border:1px solid #E5E2D9;border-radius:9px;padding:10px;}}
+  svg{{width:100%;height:auto;display:block;}}
+  table{{width:100%;border-collapse:collapse;font-size:11.5px;}}
+  th,td{{padding:5px 7px;border-bottom:1px solid #ECEAE4;text-align:left;}}
+  th{{background:#F1EFE8;font-weight:500;}}
+  .b{{font-size:10.5px;font-weight:500;padding:2px 8px;border-radius:99px;border:1px solid;white-space:nowrap;}}
+  .b-done{{background:#E6F1FB;color:#0C447C;border-color:#85B7EB;}}
+  .b-open{{background:#EEEDFE;color:#3C3489;border-color:#AFA9EC;}}
+  .b-warn{{background:#FAEEDA;color:#633806;border-color:#EF9F27;}}
+  .b-err{{background:#FAECE7;color:#712B13;border-color:#F0997B;}}
+  .b-wait{{background:#F1EFE8;color:#444441;border-color:#B4B2A9;}}
+</style></head><body><div class="wrap">
+  <div class="hd">
+    <h1>{gpu_key.upper()} · Round {round_idx} · Cleared {cleared}/{total}</h1>
+    <span class="b {vc}">{verdict}</span>
+  </div>
+  {f'<div class="card">{svg_2d}</div>' if any(it.get("category") != "comm_3d" for it in items_eval) else ''}
+  {f'<div class="card">{svg_3d}</div>' if svg_3d else ''}
+  <div class="card"><table><thead><tr><th>Target</th><th>SOL / Overlap</th><th>Speedup</th><th>Status</th><th>Judge Reason</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+</div></body></html>"""
+
+    html_path = out_dir / f"{gpu_key}_r{round_idx}_loop_judge.html"
+    html_path.write_text(html, encoding="utf-8")
+    png_info: dict[str, Any] = {"rendered": False, "png": None}
+    if render_png:
+        png_path = out_dir / f"{gpu_key}_r{round_idx}_loop_judge.png"
+        png_info = render_png_from_html(html_path, png_path)
+    return {"html": str(html_path), "svg": str(svg_path), "png": png_info.get("png"), "png_info": png_info}
+
+
+def render_live_board(live_dir: Path, out_path: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Aggregate multi-window summaries from kso.yaml or auto-discovered live_dir subdirectories [F6]."""
+    windows: list[tuple[str, str]] = []
+    if cfg and cfg.get("windows"):
+        windows = [(str(w["tag"]), str(w.get("title") or w["tag"])) for w in cfg["windows"]]
+    elif live_dir.is_dir():
+        for sub in sorted(live_dir.iterdir()):
+            if sub.is_dir() and list(sub.glob("*_latest_summary.json")):
+                windows.append((sub.name, f"Window · {sub.name}"))
+
+    total_cleared = 0
+    total_items = 0
+    cards = []
+    for tag, title in windows:
+        d = live_dir / tag
+        sums = []
+        if d.is_dir():
+            for fp in sorted(d.glob("*_latest_summary.json")):
+                try:
+                    sums.append(json.loads(fp.read_text(encoding="utf-8")))
+                except Exception:
+                    continue
+        if not sums:
+            cards.append(f'<div class="card"><div class="ch"><h2>{title}</h2><span class="b b-wait">Waiting R1</span></div></div>')
+            continue
+        wc, wt = 0, 0
+        blocks = []
+        for s in sums:
+            rows = []
+            for it in s.get("items", []):
+                wt += 1
+                st = str(it.get("status", "OPEN"))
+                if st in CLEARED_STATUSES:
+                    wc += 1
+                traj = it.get("trajectory", [])
+                if it.get("category") == "comm_3d":
+                    ts = " -> ".join(f"{p['label']}:{p['ratio']:.2f}x" for p in traj if p.get("ratio") is not None) or "pending"
+                else:
+                    ts = " -> ".join(f"{p['label']}:{p['sol_practical_pct']:.0f}%" for p in traj if p.get("sol_practical_pct") is not None) or "pending"
+                rows.append(
+                    f'<tr><td>{it["name"]}</td><td class="mono">{ts}</td><td>{float(it.get("speedup", 1.0)):.2f}x</td>'
+                    f'<td><span class="b {_status_badge_class(st)}">{st}</span></td></tr>'
+                )
+            blocks.append(
+                f'<div class="sub"><div class="sh"><b>{str(s.get("gpu", "")).upper()}</b> · R{s.get("round")} · {s.get("verdict")}</div>'
+                f'<table><thead><tr><th>Target</th><th>Trajectory</th><th>Speedup</th><th>Status</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+            )
+        total_cleared += wc
+        total_items += wt
+        bc = "b-done" if (wt > 0 and wc == wt) else "b-open"
+        cards.append(f'<div class="card"><div class="ch"><h2>{title}</h2><span class="b {bc}">Cleared {wc}/{wt}</span></div>{"".join(blocks)}</div>')
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kernel SOL Live Board</title>
+<style>
+  body{{margin:0;padding:12px;background:#FAF9F5;color:#1F1E1D;font-family:-apple-system,BlinkMacSystemFont,sans-serif;}}
+  .wrap{{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:10px;}}
+  .hd{{display:flex;justify-content:space-between;align-items:center;}}
+  .hd h1{{margin:0;font-size:16px;font-weight:500;}}
+  .grid{{display:grid;grid-template-columns:1fr 1fr;gap:10px;}}
+  @media(max-width:760px){{.grid{{grid-template-columns:1fr;}}}}
+  .card{{background:#FFF;border:1px solid #D3D1C7;border-radius:9px;padding:10px 12px;}}
+  .ch{{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;}}
+  .ch h2{{margin:0;font-size:13px;font-weight:500;}}
+  .sh{{font-size:11.5px;margin:6px 0 4px;}}
+  table{{width:100%;border-collapse:collapse;font-size:11px;}}
+  th,td{{padding:4px 6px;border-bottom:1px solid #ECEAE4;text-align:left;}}
+  th{{background:#F1EFE8;font-weight:500;}}
+  .mono{{font-family:ui-monospace,Menlo,monospace;font-size:10px;}}
+  .b{{font-size:10px;font-weight:500;padding:1px 7px;border-radius:99px;border:1px solid;white-space:nowrap;}}
+  .b-done{{background:#E6F1FB;color:#0C447C;border-color:#85B7EB;}}
+  .b-open{{background:#EEEDFE;color:#3C3489;border-color:#AFA9EC;}}
+  .b-warn{{background:#FAEEDA;color:#633806;border-color:#EF9F27;}}
+  .b-err{{background:#FAECE7;color:#712B13;border-color:#F0997B;}}
+  .b-wait{{background:#F1EFE8;color:#444441;border-color:#B4B2A9;}}
+</style></head><body><div class="wrap">
+  <div class="hd"><h1>Kernel SOL Live Board · Cleared {total_cleared}/{total_items}</h1><span>Updated {now}</span></div>
+  <div class="grid">{''.join(cards) if cards else '<div class="card">No window snapshots found yet.</div>'}</div>
+</div></body></html>"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html, encoding="utf-8")
+    return {"out": str(out_path), "windows": len(windows), "cleared": total_cleared, "total": total_items}

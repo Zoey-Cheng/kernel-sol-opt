@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kernel-sol-opt"
-version = "0.1.0"
-description = "Hardware-grounded SOL Roofline optimization, 2D/3D trend visualization, and multi-agent closed-loop verification harness for GPU kernels."
+version = "0.3.0"
+description = "Hardware-grounded 2D+3D Speed-of-Light (SOL) Roofline optimization, live visual boards, and fail-closed verification harness for GPU kernels."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -19,14 +19,20 @@ dev = [
 ]
 
 [project.scripts]
-sol-calc = "kernel_sol_opt.sol_calc:main"
-roofline-judge = "kernel_sol_opt.roofline_judge:main"
-sol-gate = "kernel_sol_opt.gate_runner:main"
-sol-board = "kernel_sol_opt.live_board:main"
-sol-audit = "kernel_sol_opt.supervisor_audit:main"
+kso = "kernel_sol_opt.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["kernel_sol_opt*"]
+
+[tool.setuptools.package-data]
+kernel_sol_opt = [
+    "data/*.yaml",
+    "hooks/*.py",
+    "skills/kso-optimize/*.md",
+    "skills/kso-optimize/references/*.md",
+    "skills/gpu-profiler-triage/*.md",
+    "skills/gpu-profiler-triage/references/*.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
