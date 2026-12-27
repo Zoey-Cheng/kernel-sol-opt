@@ -340,3 +340,63 @@ def test_auto_derive_ai_tf_high_ai_svg_3d_truncation_and_gpu_validation(tmp_path
     svg_3d = Path(s3["artifacts"]["svg"]).read_text(encoding="utf-8")
     assert "8xH100/8xH20 EP=8 FP8 MoE Fwd Ove..." in svg_3d
     assert 'x="264.0"' in svg_3d
+
+
+def test_live_speedup_never_false_stalled_by_prior_dead_ends_and_skipped_diag(tmp_path: Path) -> None:
+    prof = _mk_prof(tmp_path, "ncu_r7.rep")
+    wcfg = {
+        "tag": "w2d_stall",
+        "gpus": ["gb300"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "sparse_mla",
+                "name": "Sparse MLA",
+                "category": "onchip_coupled",
+                "precision": "bf16",
+                "track": "forward_0ulp",
+                "gpus": ["gb300"],
+                "priority": "P0",
+                "e2e_share": 0.16,  # wall_delta = max(1.5, 0.3/0.16) = 1.875%
+            }
+        ],
+    }
+    de = tmp_path / "dead_ends.jsonl"
+    de.write_text(
+        "\n".join(
+            [
+                json.dumps({"target_id": "sparse_mla", "gpu": "gb300", "floor_revision": 1, "round": 5, "hypothesis_id": "h_old1", "vs_prev_ci": {"lo": 0.99, "hi": 1.005}, "profiler_artifact": prof}),
+                json.dumps({"target_id": "sparse_mla", "gpu": "gb300", "floor_revision": 1, "round": 6, "hypothesis_id": "h_old2", "vs_prev_ci": {"lo": 0.99, "hi": 1.004}, "profiler_artifact": prof}),
+                json.dumps({"target_id": "sparse_mla", "gpu": "gb300", "floor_revision": 1, "round": 6, "hypothesis_id": "h_bad_tool", "vs_prev_ci": {"lo": 0.99, "hi": 1.004}, "profiler_artifact": {"tool": "abba", "path": str(tmp_path / "ncu_r7.rep")}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # R7 itself delivers +2.166% (> 1.875% wall_delta) -> MUST NOT trigger DONE_WALL even with judge signoff!
+    r7 = {
+        "gpu": "gb300",
+        "round": 7,
+        "items": [
+            {
+                "id": "sparse_mla",
+                "flops": 2e11,
+                "bytes_fused": 5e8,
+                "lat_base_us": 260.0,
+                "lat_cur_us": 240.0,
+                "vs_base_ci": {"lo": 1.07, "hi": 1.09},
+                "vs_prev_ci": {"lo": 1.015, "hi": 1.02166},
+                "hypothesis_id": "h_r7_win",
+                "profiler_artifact": prof,
+                "judge_signoff_path": _mk_judge_signoff(tmp_path, "sparse_mla"),
+            }
+        ],
+    }
+    p7 = tmp_path / "r7.json"
+    p7.write_text(json.dumps(r7), encoding="utf-8")
+    s7 = judge_round(r7, p7, wcfg, tmp_path / "out_r7", dead_ends_path=de, strict=True)
+    it7 = s7["items"][0]
+    assert it7["status"] == "OPEN"
+    assert s7["exit_code"] == 2
+    assert it7["distinct_hypotheses"] == []
+    assert any(x["hypothesis_id"] == "h_bad_tool" for x in it7.get("dead_ends_skipped", []))

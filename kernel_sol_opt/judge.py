@@ -90,12 +90,17 @@ def _load_verified_dead_ends(
     gpu_key: str,
     floor_rev: int,
     strict: bool,
-) -> list[tuple[str, float]]:
-    """Read verified dead-end hypotheses filtered strictly by (target_id, gpu, floor_revision) [R2-1]."""
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Read verified dead-end hypotheses filtered strictly by (target_id, gpu, floor_revision) [R2-1].
+
+    Returns `(verified_records, skipped_diagnostics)` so non-profiler or malformed entries are
+    surfaced clearly instead of silently dropped.
+    """
     if not dead_ends_path or not dead_ends_path.is_file():
-        return []
-    out: list[tuple[str, float]] = []
-    for line in dead_ends_path.read_text(encoding="utf-8").splitlines():
+        return [], []
+    out: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for idx, line in enumerate(dead_ends_path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
         try:
@@ -108,36 +113,56 @@ def _load_verified_dead_ends(
             continue
         hyp = str(rec.get("hypothesis_id") or "").strip()
         if not hyp:
+            skipped.append({"line": str(idx), "hypothesis_id": "", "reason": "missing hypothesis_id"})
             continue
-        has_prof, _, _, _ = _extract_profiler_evidence(rec, strict=strict)
+        has_prof, prof_tool, prof_detail, _ = _extract_profiler_evidence(rec, strict=strict)
         if not has_prof:
+            skipped.append({"line": str(idx), "hypothesis_id": hyp, "reason": f"profiler rejected (tool={prof_tool}): {prof_detail}"})
             continue
         _, prev_hi = _read_ci(rec.get("vs_prev_ci"), rec.get("prev_ci_lo"), rec.get("prev_ci_hi"))
         if prev_hi is None:
+            skipped.append({"line": str(idx), "hypothesis_id": hyp, "reason": "missing vs_prev_ci"})
             continue
-        out.append((hyp, (prev_hi - 1.0) * 100.0))
-    return out
+        de_round = rec.get("round", rec.get("after_round"))
+        out.append(
+            {
+                "hypothesis_id": hyp,
+                "gain_ub": (prev_hi - 1.0) * 100.0,
+                "round": int(de_round) if de_round is not None else None,
+            }
+        )
+    return out, skipped
 
 
 def _compute_history_stalled(
     item: dict[str, Any],
     item_history: list[dict[str, Any]],
-    dead_ends: list[tuple[str, float]],
+    dead_ends: list[dict[str, Any]],
     wall_delta_pct: float,
     min_distinct_hyps: int,
     allow_self_reported: bool,
 ) -> tuple[bool, list[str]]:
-    """Check wall stagnation ONLY via incremental `vs_prev_ci` across distinct hypotheses [R2-1, F3]."""
-    seen: set[str] = set()
-    attempts: list[tuple[str, float]] = []
+    """Check wall stagnation ONLY via incremental `vs_prev_ci` across distinct hypotheses [R2-1, F3].
+
+    Key invariants:
+    - If the latest submitted round itself achieved a meaningful incremental gain
+      (`cur_gain_ub >= wall_delta_pct`), the target is NOT stalled — older dead-ends never
+      override a live speedup.
+    - Dead-ends stamped with `round` / `after_round` earlier than the most recent winning round
+      are automatically retired from the current stall streak.
+    """
+    hist_attempts: list[tuple[str, float, int]] = []
     prev_lat: float | None = None
     prev_ratio: float | None = None
+    last_win_round = 0
+    latest_gain_ub: float | None = None
 
-    for entry in item_history:
+    for h_idx, entry in enumerate(item_history, start=1):
         hyp = str(entry.get("hypothesis_id") or "").strip()
         lat = float(entry.get("lat_cur_us", 0.0))
         ratio = entry.get("ratio_vs_practical_overlap", entry.get("ratio_vs_ideal_overlap"))
         _, prev_hi = _read_ci(entry.get("vs_prev_ci"), entry.get("prev_ci_lo"), entry.get("prev_ci_hi"))
+        e_round = int(entry.get("_round", entry.get("round", h_idx)))
 
         gain_ub: float | None = None
         if prev_hi is not None:
@@ -147,18 +172,41 @@ def _compute_history_stalled(
         elif prev_lat and prev_lat > 0 and lat > 0:
             gain_ub = (prev_lat - lat) / prev_lat * 100.0
 
-        if hyp and gain_ub is not None and hyp not in seen:
-            seen.add(hyp)
-            attempts.append((hyp, gain_ub))
+        if gain_ub is not None:
+            latest_gain_ub = gain_ub
+            if gain_ub >= wall_delta_pct:
+                last_win_round = max(last_win_round, e_round)
+            if hyp:
+                hist_attempts.append((hyp, gain_ub, e_round))
         if lat > 0:
             prev_lat = lat
         if ratio is not None:
             prev_ratio = float(ratio)
 
-    for hyp, gain_ub in dead_ends:
+    # Latest submitted round broke through with a real incremental gain -> NEVER stalled!
+    if latest_gain_ub is not None and latest_gain_ub >= wall_delta_pct:
+        return False, []
+
+    seen: set[str] = set()
+    stalled_hyps: list[tuple[str, float]] = []
+    # Only count history attempts at or after the last winning round that did not break through
+    for hyp, gain_ub, e_round in hist_attempts:
+        if e_round <= last_win_round and gain_ub >= wall_delta_pct:
+            continue
+        if e_round < last_win_round:
+            continue
         if hyp not in seen:
             seen.add(hyp)
-            attempts.append((hyp, gain_ub))
+            stalled_hyps.append((hyp, gain_ub))
+
+    for de in dead_ends:
+        hyp = str(de["hypothesis_id"])
+        de_round = de.get("round")
+        if de_round is not None and int(de_round) < last_win_round:
+            continue
+        if hyp not in seen:
+            seen.add(hyp)
+            stalled_hyps.append((hyp, float(de["gain_ub"])))
 
     if allow_self_reported:
         for hrec in item.get("hypothesis_history", []):
@@ -169,11 +217,11 @@ def _compute_history_stalled(
             g = (prev_hi - 1.0) * 100.0 if prev_hi is not None else hrec.get("gain_ub_pct")
             if g is not None:
                 seen.add(hyp)
-                attempts.append((hyp, float(g)))
+                stalled_hyps.append((hyp, float(g)))
 
-    if len(attempts) < min_distinct_hyps:
-        return False, [h for h, _ in attempts]
-    recent = attempts[-min_distinct_hyps:]
+    if len(stalled_hyps) < min_distinct_hyps:
+        return False, [h for h, _ in stalled_hyps]
+    recent = stalled_hyps[-min_distinct_hyps:]
     return all(g < wall_delta_pct for _, g in recent), [h for h, _ in recent]
 
 
@@ -214,7 +262,8 @@ def evaluate_item(
     gpu_spec: dict[str, Any],
     thresholds: dict[str, Any],
     item_history: list[dict[str, Any]],
-    dead_ends: list[tuple[str, float]],
+    dead_ends: list[dict[str, Any]],
+    dead_ends_skipped: list[dict[str, str]] | None = None,
     e2e_gain_floor_pct: float = 0.3,
     strict: bool = True,
     allow_self_reported: bool = False,
@@ -342,6 +391,8 @@ def evaluate_item(
             "wall_delta_pct": round(wall_delta, 2),
         }
     )
+    if dead_ends_skipped:
+        common_meta["dead_ends_skipped"] = dead_ends_skipped
 
     # 3. 3D comm_3d evaluation (practical ceiling for DONE_SOL)
     if cat == "comm_3d":
@@ -524,7 +575,9 @@ def judge_round(
         for pit in prev_doc.get("items", []):
             pid = str(pit.get("id") or pit.get("name"))
             frev = int(pit.get("floor_revision", prev_doc.get("floor_revision", 1)))
-            history_by_key.setdefault((pid, frev), []).append(pit)
+            pit_copy = dict(pit)
+            pit_copy["_round"] = int(prev_doc.get("round", rec.get("round", 0)) or 0)
+            history_by_key.setdefault((pid, frev), []).append(pit_copy)
 
     submitted: dict[str, dict[str, Any]] = {}
     for raw_it in round_doc.get("items", []):
@@ -604,8 +657,9 @@ def judge_round(
             merged["budget_used_rounds"] = int(mrec.get("budget_used_rounds", 0))
 
         frev = int(merged["floor_revision"])
+        merged["_round"] = round_idx
         hist = list(history_by_key.get((tid, frev), [])) + [merged]
-        dead_ends = _load_verified_dead_ends(dead_ends_path, tid, gpu_key, frev, strict=strict)
+        dead_ends, dead_ends_skipped = _load_verified_dead_ends(dead_ends_path, tid, gpu_key, frev, strict=strict)
 
         ev = evaluate_item(
             merged,
@@ -613,6 +667,7 @@ def judge_round(
             thresholds,
             item_history=hist,
             dead_ends=dead_ends,
+            dead_ends_skipped=dead_ends_skipped,
             e2e_gain_floor_pct=e2e_floor,
             strict=strict,
             allow_self_reported=(not has_ledger and not strict),
