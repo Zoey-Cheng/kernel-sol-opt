@@ -269,12 +269,13 @@ def evaluate_item(
                 else scale_theo_to_practical(item, gpu_spec, sol_theo)
             )
 
+    derived_ai, derived_tf = _derive_ai_tf(item)
     common_meta: dict[str, Any] = {
         "speedup": round(speedup, 4),
         "lat_base_us": lat_base,
         "lat_cur_us": lat_cur,
-        "ai": item.get("ai"),
-        "tf": item.get("tf"),
+        "ai": derived_ai,
+        "tf": derived_tf,
         "sol_theo_pct": round(sol_theo, 2) if sol_theo is not None else None,
         "sol_practical_pct": round(sol_prac, 2) if sol_prac is not None else None,
         "ratio_vs_practical_overlap": round(ratio_prac, 4) if ratio_prac is not None else None,
@@ -411,6 +412,27 @@ def evaluate_item(
     return _budget_or_continue(item, priority, has_prof, prof_tool, f"Practical SOL {sol_prac:.1f}%, {gap:.1f}% below {phys_prac_line:.0f}% roof{extra}", common_meta)
 
 
+def _derive_ai_tf(item: dict[str, Any], lat_override_us: float | None = None) -> tuple[float | None, float | None]:
+    """Derive arithmetic intensity (FLOPs/Byte) and achieved TF/s when raw flops/bytes/latency are supplied."""
+    ai_val = item.get("ai")
+    tf_val = item.get("tf")
+    flops = float(item.get("flops", 0.0) or 0.0)
+    bytes_fused = float(item.get("bytes_fused", item.get("bytes", 0.0)) or 0.0)
+    lat_us = float(lat_override_us if lat_override_us is not None else (item.get("lat_cur_us", 0.0) or 0.0))
+
+    if ai_val is None and flops > 0.0 and bytes_fused > 0.0:
+        ai_val = round(flops / bytes_fused, 3)
+    elif ai_val is not None:
+        ai_val = float(ai_val)
+
+    if (tf_val is None or lat_override_us is not None) and flops > 0.0 and lat_us > 0.0:
+        tf_val = round(flops / (lat_us * 1e6), 3)
+    elif tf_val is not None:
+        tf_val = float(tf_val)
+
+    return ai_val, tf_val
+
+
 def _r0_practical_sol(item: dict[str, Any], gpu_spec: dict[str, Any]) -> float | None:
     """Compute R0 on the SAME practical axis as R1+ (fixes F5 fake jump)."""
     lat_base = float(item.get("lat_base_us", 0.0))
@@ -451,7 +473,23 @@ def judge_round(
 ) -> dict[str, Any]:
     """Evaluate a round against window contract + durable state ledger (returns summary + exit_code)."""
     specs = load_gpu_specs(overlay_path=specs_overlay)
-    gpu_key = str(round_doc["gpu"]).lower()
+    raw_gpu = round_doc.get("gpu")
+    if not raw_gpu:
+        item_gpus = {
+            str(it.get("gpu")).strip().lower()
+            for it in round_doc.get("items", [])
+            if isinstance(it, dict) and str(it.get("gpu") or "").strip()
+        }
+        if len(item_gpus) == 1:
+            raw_gpu = next(iter(item_gpus))
+        elif len(item_gpus) > 1:
+            raise ValueError(
+                f"Round input JSON contains multiple GPUs ({sorted(item_gpus)}) without top-level 'gpu'; "
+                "submit one per-GPU round file (e.g. rN_<gpu>.json)."
+            )
+        else:
+            raise ValueError("Round input JSON is missing required top-level 'gpu' field.")
+    gpu_key = str(raw_gpu).lower()
     if gpu_key not in specs["gpus"]:
         raise KeyError(f"Unknown GPU '{gpu_key}'")
     gpu_spec = specs["gpus"][gpu_key]
@@ -594,8 +632,10 @@ def judge_round(
             ev["ratio_base"] = r0_r
         else:
             r0_s = _r0_practical_sol(merged, gpu_spec)
+            r0_lat = float(merged.get("lat_base_us", 0.0) or 0.0)
+            r0_ai, r0_tf = _derive_ai_tf(merged, lat_override_us=r0_lat if r0_lat > 0 else None)
             if r0_s is not None:
-                traj.append({"label": "R0", "sol_practical_pct": r0_s, "ai": merged.get("ai")})
+                traj.append({"label": "R0", "sol_practical_pct": r0_s, "ai": r0_ai, "tf": r0_tf})
             for idx, h in enumerate(hist, start=1):
                 c = compute_item_sol(h, gpu_spec)
                 sp = c["sol_practical_pct"]
@@ -604,7 +644,10 @@ def judge_round(
                 if sp is None and h.get("sol_theo_pct") is not None:
                     sp = scale_theo_to_practical(merged, gpu_spec, float(h["sol_theo_pct"]))
                 if sp is not None:
-                    traj.append({"label": f"R{idx}", "sol_practical_pct": round(float(sp), 2), "ai": h.get("ai", merged.get("ai")), "tf": h.get("tf")})
+                    h_ai, h_tf = _derive_ai_tf(h)
+                    if h_ai is None:
+                        h_ai = r0_ai
+                    traj.append({"label": f"R{idx}", "sol_practical_pct": round(float(sp), 2), "ai": h_ai, "tf": h_tf})
 
         items_eval.append({"id": tid, "name": merged["name"], "category": merged["category"], "trajectory": traj, **ev})
 

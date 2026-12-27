@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from kernel_sol_opt.gate import sha256_file
 from kernel_sol_opt.judge import judge_round
 
@@ -242,3 +244,98 @@ def test_per_item_floor_revision_and_3d_b200_no_false_floor_b4_r2_2(tmp_path: Pa
     assert by_id["ep_comm"]["status"] == "DONE_SOL"
     assert by_id["tp_comm"]["status"] == "FLOOR_INVALIDATED"
     assert s1["exit_code"] == 4
+
+
+def test_auto_derive_ai_tf_high_ai_svg_3d_truncation_and_gpu_validation(tmp_path: Path) -> None:
+    prof = _mk_prof(tmp_path, "ncu_high_ai.ncu-rep")
+    wcfg_2d = {
+        "tag": "w2d_ai",
+        "gpus": ["b200"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "fp8_moe_32k",
+                "name": "FP8 MoE 32K + Per-Rank EP4/EP8 Shapes",
+                "category": "multi_serial",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "gpus": ["b200"],
+                "priority": "P0",
+                "e2e_share": 0.25,
+            }
+        ],
+    }
+    # Missing top-level gpu but single item carries gpu -> inferred cleanly; raw flops/bytes -> auto ai & tf
+    r1 = {
+        "round": 1,
+        "items": [
+            {
+                "id": "fp8_moe_32k",
+                "gpu": "b200",
+                "flops": 3.6154e12,
+                "bytes_fused": 1.0e9,
+                "lat_base_us": 2200.0,
+                "lat_cur_us": 2000.0,
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p1 = tmp_path / "r1.json"
+    p1.write_text(json.dumps(r1), encoding="utf-8")
+    s1 = judge_round(r1, p1, wcfg_2d, tmp_path / "out_2d", strict=True)
+    it0 = s1["items"][0]
+    assert it0["ai"] == pytest.approx(3615.4, rel=1e-3)
+    assert it0["tf"] == pytest.approx(1807.7, rel=1e-3)
+    assert it0["trajectory"][0]["ai"] == pytest.approx(3615.4, rel=1e-3)
+    svg_2d = Path(s1["artifacts"]["svg"]).read_text(encoding="utf-8")
+    assert ">10000</text>" in svg_2d
+    assert 'text-anchor="end"' in svg_2d
+
+    # Multi-GPU JSON without top-level gpu -> clear ValueError (never raw KeyError)
+    r_multi = {"round": 1, "items": [{"id": "a", "gpu": "h100_sxm"}, {"id": "b", "gpu": "h20"}]}
+    with pytest.raises(ValueError, match="multiple GPUs"):
+        judge_round(r_multi, p1, wcfg_2d, tmp_path / "out_err", strict=True)
+
+    # 3D long name truncation with ellipsis
+    wcfg_3d = {
+        "tag": "w3d_trunc",
+        "gpus": ["h100_sxm"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "ep_long",
+                "name": "8xH100/8xH20 EP=8 FP8 MoE Fwd Overlap Very Long Name",
+                "category": "comm_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "gpus": ["h100_sxm"],
+                "comm_mode": "ce_sharp",
+                "priority": "P0",
+                "e2e_share": 0.3,
+            }
+        ],
+    }
+    prof3 = _mk_prof(tmp_path, "nsys_trunc.sqlite")
+    prof3["tool"] = "nsys"
+    r3 = {
+        "gpu": "h100_sxm",
+        "round": 1,
+        "items": [
+            {
+                "id": "ep_long",
+                "comm_link": "nvlink",
+                "comm_bytes": 64e6,
+                "t_local_us": 200.0,
+                "t_local_theo_us": 180.0,
+                "lat_base_us": 300.0,
+                "lat_cur_us": 260.0,
+                "profiler_artifact": prof3,
+            }
+        ],
+    }
+    p3 = tmp_path / "r3.json"
+    p3.write_text(json.dumps(r3), encoding="utf-8")
+    s3 = judge_round(r3, p3, wcfg_3d, tmp_path / "out_3d", strict=True)
+    svg_3d = Path(s3["artifacts"]["svg"]).read_text(encoding="utf-8")
+    assert "8xH100/8xH20 EP=8 FP8 MoE Fwd Ove..." in svg_3d
+    assert 'x="264.0"' in svg_3d

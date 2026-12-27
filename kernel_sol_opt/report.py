@@ -1,6 +1,7 @@
 """Visual Roofline report & live board renderer (flat palette, strictly NO green, zero Node/Playwright [F6, F7])."""
 from __future__ import annotations
 
+import html as _html
 import json
 import math
 import os
@@ -13,6 +14,17 @@ from typing import Any
 # Restrained flat palette (strictly NO green)
 SERIES_COLORS = ["#534AB7", "#D85A30", "#185FA5", "#D4537E", "#D97706", "#5F5E5A"]
 CLEARED_STATUSES = {"DONE_SOL", "DONE_WALL", "DONE_BUDGET", "BLOCKED_EXTERNAL"}
+
+
+def _esc(text: Any) -> str:
+    return _html.escape(str(text), quote=True)
+
+
+def _trunc(text: Any, max_chars: int) -> str:
+    s = str(text)
+    if len(s) <= max_chars:
+        return s
+    return s[: max(1, max_chars - 3)].rstrip() + "..."
 
 
 def _status_badge_class(status: str) -> str:
@@ -77,7 +89,20 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
     bf16_prac = float(gpu_spec.get("bf16_tc_practical_tflops", gpu_spec["bf16_tc_tflops"]))
     fp8_prac = float(gpu_spec.get("fp8_tc_practical_tflops", gpu_spec["fp8_tc_tflops"]))
 
-    ai_min, ai_max = 1.0, 2000.0
+    two_d = [it for it in items if it.get("category") != "comm_3d"]
+    max_item_ai = 0.0
+    for it in two_d:
+        if it.get("ai"):
+            max_item_ai = max(max_item_ai, float(it["ai"]))
+        for p in it.get("trajectory", []):
+            if p.get("ai"):
+                max_item_ai = max(max_item_ai, float(p["ai"]))
+
+    ai_min = 1.0
+    if max_item_ai > 1600.0:
+        ai_max = float(10 ** math.ceil(math.log10(max_item_ai * 1.5)))
+    else:
+        ai_max = 2000.0
     tf_min, tf_max = 1.0, max(fp8_prac * 1.25, 200.0)
 
     def sx(ai: float) -> float:
@@ -95,10 +120,12 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
         return " ".join(f"{sx(a):.1f},{sy(t):.1f}" for a, t in pts)
 
     grid_lines = []
-    for a in (1, 10, 100, 1000):
-        x = sx(a)
+    ai_tick = 1
+    while ai_tick <= ai_max * 1.001:
+        x = sx(float(ai_tick))
         grid_lines.append(f'<line x1="{x:.1f}" y1="{pt}" x2="{x:.1f}" y2="{pt+ph}" stroke="#E7E5DF" stroke-width="1"/>')
-        grid_lines.append(f'<text x="{x:.1f}" y="{pt+ph+16}" font-size="10.5" fill="#5F5E5A" text-anchor="middle">{a}</text>')
+        grid_lines.append(f'<text x="{x:.1f}" y="{pt+ph+16}" font-size="10.5" fill="#5F5E5A" text-anchor="middle">{ai_tick}</text>')
+        ai_tick *= 10
     for t in (1, 10, 100, 1000, 4000):
         if t <= tf_max:
             y = sy(t)
@@ -106,7 +133,6 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
             grid_lines.append(f'<text x="{pl-8}" y="{y+3.5:.1f}" font-size="10.5" fill="#5F5E5A" text-anchor="end">{t}</text>')
 
     series_elems = []
-    two_d = [it for it in items if it.get("category") != "comm_3d"]
     for idx, it in enumerate(two_d):
         col = SERIES_COLORS[idx % len(SERIES_COLORS)]
         traj = it.get("trajectory", [])
@@ -129,9 +155,16 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
             series_elems.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{fill}" stroke="{col}" stroke-width="1.6"/>')
             if j == len(coords) - 1:
                 sol_s = f"{it.get('sol_practical_pct', 0.0):.0f}%"
-                series_elems.append(
-                    f'<text x="{x+7:.1f}" y="{y-4:.1f}" font-size="10.5" font-weight="500" fill="{col}">{it["name"]} ({sol_s})</text>'
-                )
+                lbl_str = f"{_trunc(it['name'], 34)} ({sol_s})"
+                est_w = len(lbl_str) * 6.0
+                if x + 8.0 + est_w > pl + pw - 4.0:
+                    series_elems.append(
+                        f'<text x="{x-8:.1f}" y="{y-4:.1f}" font-size="10.5" font-weight="500" fill="{col}" text-anchor="end">{_esc(lbl_str)}</text>'
+                    )
+                else:
+                    series_elems.append(
+                        f'<text x="{x+7:.1f}" y="{y-4:.1f}" font-size="10.5" font-weight="500" fill="{col}">{_esc(lbl_str)}</text>'
+                    )
 
     return f"""<svg viewBox="0 0 {W} {H}" width="{W}" height="{H}" xmlns="http://www.w3.org/2000/svg">
   <rect width="{W}" height="{H}" fill="#FAF9F5" rx="8"/>
@@ -160,15 +193,16 @@ def build_3d_overlap_svg(gpu_key: str, items: list[dict[str, Any]]) -> str:
         r_cur = float(it.get("ratio_vs_practical_overlap") or 0.0)
         r_base = float(it.get("ratio_base") or max(r_cur, 1.0))
         max_r = max(2.0, r_base * 1.1, r_cur * 1.1)
-        bw = 460.0
-        x0 = 230.0
+        bw = 420.0
+        x0 = 264.0
         w_base = bw * min(1.0, r_base / max_r)
         w_cur = bw * min(1.0, r_cur / max_r)
         w_ideal = bw * min(1.0, 1.0 / max_r)
         col = SERIES_COLORS[i % len(SERIES_COLORS)]
+        short_name = _esc(_trunc(it["name"], 36))
         bars.append(
-            f'<text x="16" y="{y+18}" font-size="11.5" font-weight="500" fill="#1F1E1D">{it["name"]}</text>'
-            f'<text x="16" y="{y+34}" font-size="10" fill="#5F5E5A">{it["status"]} · {it.get("speedup", 1.0):.2f}x</text>'
+            f'<text x="16" y="{y+18}" font-size="11" font-weight="500" fill="#1F1E1D">{short_name}</text>'
+            f'<text x="16" y="{y+34}" font-size="10" fill="#5F5E5A">{_esc(it["status"])} · {it.get("speedup", 1.0):.2f}x</text>'
             f'<rect x="{x0}" y="{y+6}" width="{w_base:.1f}" height="10" rx="3" fill="#D3D1C7"/>'
             f'<rect x="{x0}" y="{y+20}" width="{w_cur:.1f}" height="14" rx="3" fill="{col}" fill-opacity="0.82"/>'
             f'<line x1="{x0+w_ideal:.1f}" y1="{y+2}" x2="{x0+w_ideal:.1f}" y2="{y+40}" stroke="#993C1D" stroke-width="1.5" stroke-dasharray="4 3"/>'
