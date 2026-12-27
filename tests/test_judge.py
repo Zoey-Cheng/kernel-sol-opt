@@ -446,3 +446,75 @@ def test_small_m_multi_launch_and_explicit_floor(tmp_path: Path) -> None:
     assert s1["exit_code"] == 0
     assert s1["items"][0]["status"] == "DONE_SOL"
     assert "2200.0 us" in s1["items"][0]["reason"]
+
+
+def test_post_win_dead_ends_unblocked_on_signoff_replay_round(tmp_path: Path) -> None:
+    prof = _mk_prof(tmp_path, "nsys_r17.sqlite")
+    prof["tool"] = "nsys"
+    wcfg = {
+        "tag": "w3d_replay",
+        "gpus": ["h100_sxm"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "ep8_fwd",
+                "name": "EP8 FP8 Fwd",
+                "category": "comm_3d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "comm_mode": "ce_sharp",
+                "gpus": ["h100_sxm"],
+                "priority": "P0",
+                "e2e_share": 0.32,
+            }
+        ],
+    }
+    # R17 was a noisy winning round (vs_prev_ci.hi = 1.071 -> +7.1%), then R18 & R19 reverted into dead_ends.jsonl
+    r17 = {
+        "gpu": "h100_sxm",
+        "round": 17,
+        "items": [
+            {
+                "id": "ep8_fwd",
+                "comm_link": "nvlink",
+                "comm_bytes": 64e6,
+                "t_local_us": 5000.0,
+                "t_local_theo_us": 4500.0,
+                "lat_base_us": 6800.0,
+                "lat_cur_us": 6520.0,
+                "vs_base_ci": {"lo": 1.02, "hi": 1.06},
+                "vs_prev_ci": {"lo": 0.987, "hi": 1.071},
+                "hypothesis_id": "h_r17_win",
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p17 = tmp_path / "r17.json"
+    p17.write_text(json.dumps(r17), encoding="utf-8")
+
+    de = tmp_path / "dead_ends.jsonl"
+    de.write_text(
+        "\n".join(
+            [
+                json.dumps({"target_id": "ep8_fwd", "gpu": "h100_sxm", "floor_revision": 1, "round": 18, "hypothesis_id": "h_r18_fail", "vs_prev_ci": {"lo": 0.95, "hi": 1.002}, "profiler_artifact": prof}),
+                json.dumps({"target_id": "ep8_fwd", "gpu": "h100_sxm", "floor_revision": 1, "round": 19, "hypothesis_id": "h_r19_fail", "vs_prev_ci": {"lo": 0.96, "hi": 1.004}, "profiler_artifact": prof}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Re-submitting R17's unchanged best point with Judge signoff + post-win dead-ends (R18, R19) -> DONE_WALL!
+    r20 = json.loads(json.dumps(r17))
+    r20["round"] = 20
+    r20["items"][0]["judge_signoff_path"] = _mk_judge_signoff(tmp_path, "ep8_fwd")
+    p20 = tmp_path / "r20.json"
+    p20.write_text(json.dumps(r20), encoding="utf-8")
+    fake_state = {
+        "target_matrix": {"ep8_fwd::h100_sxm": {"status": "ACTIVE", "floor_revision": 1}},
+        "round_ledger": [{"gpu": "h100_sxm", "round": 17, "input_path": str(p17)}],
+    }
+    s20 = judge_round(r20, p20, wcfg, tmp_path / "out_r20", state_doc=fake_state, dead_ends_path=de, strict=True)
+    assert s20["exit_code"] == 0
+    assert s20["items"][0]["status"] == "DONE_WALL"
+    assert set(s20["items"][0]["distinct_hypotheses"]) == {"h_r18_fail", "h_r19_fail"}

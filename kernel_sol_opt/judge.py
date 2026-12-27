@@ -155,7 +155,7 @@ def _compute_history_stalled(
     prev_lat: float | None = None
     prev_ratio: float | None = None
     last_win_round = 0
-    latest_gain_ub: float | None = None
+    latest_is_real_win = False
 
     for h_idx, entry in enumerate(item_history, start=1):
         hyp = str(entry.get("hypothesis_id") or "").strip()
@@ -164,18 +164,32 @@ def _compute_history_stalled(
         _, prev_hi = _read_ci(entry.get("vs_prev_ci"), entry.get("prev_ci_lo"), entry.get("prev_ci_hi"))
         e_round = int(entry.get("_round", entry.get("round", h_idx)))
 
+        # Detect signoff replay of the exact same unchanged best point (lat/ratio unchanged vs previous round)
+        unchanged_replay = (
+            (prev_lat is not None and lat > 0 and abs(lat - prev_lat) <= 1e-6 * max(1.0, prev_lat))
+            or (
+                entry.get("category") == "comm_3d"
+                and prev_ratio is not None
+                and ratio is not None
+                and abs(float(ratio) - prev_ratio) <= 1e-6
+            )
+        )
+
         gain_ub: float | None = None
-        if prev_hi is not None:
+        if unchanged_replay:
+            gain_ub = 0.0
+        elif prev_hi is not None:
             gain_ub = (prev_hi - 1.0) * 100.0
         elif entry.get("category") == "comm_3d" and prev_ratio and ratio:
             gain_ub = (float(prev_ratio) - float(ratio)) / float(prev_ratio) * 100.0
         elif prev_lat and prev_lat > 0 and lat > 0:
             gain_ub = (prev_lat - lat) / prev_lat * 100.0
 
+        latest_is_real_win = False
         if gain_ub is not None:
-            latest_gain_ub = gain_ub
-            if gain_ub >= wall_delta_pct:
+            if gain_ub >= wall_delta_pct and not unchanged_replay:
                 last_win_round = max(last_win_round, e_round)
+                latest_is_real_win = True
             if hyp:
                 hist_attempts.append((hyp, gain_ub, e_round))
         if lat > 0:
@@ -183,8 +197,12 @@ def _compute_history_stalled(
         if ratio is not None:
             prev_ratio = float(ratio)
 
-    # Latest submitted round broke through with a real incremental gain -> NEVER stalled!
-    if latest_gain_ub is not None and latest_gain_ub >= wall_delta_pct:
+    # Check whether verified dead-ends strictly post-date the last winning round
+    post_win_dead_ends = [
+        de for de in dead_ends if de.get("round") is not None and int(de["round"]) > last_win_round
+    ]
+    # Latest submitted round broke through with a real incremental gain and no newer dead-ends exist -> NEVER stalled!
+    if latest_is_real_win and len(post_win_dead_ends) < min_distinct_hyps:
         return False, []
 
     seen: set[str] = set()
@@ -202,7 +220,7 @@ def _compute_history_stalled(
     for de in dead_ends:
         hyp = str(de["hypothesis_id"])
         de_round = de.get("round")
-        if de_round is not None and int(de_round) < last_win_round:
+        if de_round is not None and int(de_round) <= last_win_round:
             continue
         if hyp not in seen:
             seen.add(hyp)
