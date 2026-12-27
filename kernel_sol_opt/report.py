@@ -132,7 +132,15 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
             grid_lines.append(f'<line x1="{pl}" y1="{y:.1f}" x2="{pl+pw}" y2="{y:.1f}" stroke="#E7E5DF" stroke-width="1"/>')
             grid_lines.append(f'<text x="{pl-8}" y="{y+3.5:.1f}" font-size="10.5" fill="#5F5E5A" text-anchor="end">{t}</text>')
 
-    series_elems = []
+    # Pre-register roof labels and data points for greedy label collision avoidance
+    fp8_roof_y = sy(fp8_prac)
+    bf16_roof_y = sy(bf16_prac)
+    occupied: list[tuple[float, float, float, float]] = [
+        (pl + pw - 210.0, fp8_roof_y - 16.0, pl + pw, fp8_roof_y),
+        (pl + pw - 210.0, bf16_roof_y - 16.0, pl + pw, bf16_roof_y),
+    ]
+
+    series_data: list[tuple[dict[str, Any], str, list[tuple[float, float, str]]]] = []
     for idx, it in enumerate(two_d):
         col = SERIES_COLORS[idx % len(SERIES_COLORS)]
         traj = it.get("trajectory", [])
@@ -146,6 +154,60 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
                 tf = roof_at_ai * (float(p["sol_practical_pct"]) / 100.0)
             if tf > 0:
                 coords.append((sx(ai), sy(tf), str(p.get("label", ""))))
+        series_data.append((it, col, coords))
+        for cx, cy, _ in coords:
+            occupied.append((cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0))
+
+    def _overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        ox = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+        oy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+        return ox * oy
+
+    def _place_label(x: float, y: float, text_str: str) -> tuple[float, float, str, tuple[float, float, float, float]]:
+        est_w = max(48.0, len(text_str) * 5.8 + 8.0)
+        est_h = 15.0
+        # Candidate offsets: (dx, dy_baseline, anchor)
+        cands = [
+            (8.0, -6.0, "start"),
+            (8.0, 14.0, "start"),
+            (-8.0, -6.0, "end"),
+            (-8.0, 14.0, "end"),
+            (8.0, -22.0, "start"),
+            (8.0, 28.0, "start"),
+            (-8.0, -22.0, "end"),
+            (-8.0, 28.0, "end"),
+        ]
+        best = None
+        best_cost = float("inf")
+        for dx, dy, anchor in cands:
+            tx = x + dx
+            ty = y + dy
+            bx0 = tx - 3.0 if anchor == "start" else tx - est_w + 3.0
+            bx1 = bx0 + est_w
+            by0 = ty - 11.5
+            by1 = by0 + est_h
+            # Heavy penalty for escaping plot frame
+            oob = (
+                max(0.0, pl - bx0)
+                + max(0.0, bx1 - (pl + pw - 2.0))
+                + max(0.0, pt - by0)
+                + max(0.0, by1 - (pt + ph - 2.0))
+            )
+            box = (bx0, by0, bx1, by1)
+            ov = sum(_overlap_area(box, occ) for occ in occupied)
+            cost = oob * 1000.0 + ov
+            if cost < best_cost:
+                best_cost = cost
+                best = (tx, ty, anchor, box)
+                if cost == 0.0:
+                    break
+        assert best is not None
+        occupied.append(best[3])
+        return best
+
+    series_elems = []
+    label_elems = []
+    for it, col, coords in series_data:
         if len(coords) >= 2:
             pstr = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in coords)
             series_elems.append(f'<polyline points="{pstr}" fill="none" stroke="{col}" stroke-width="2" stroke-linecap="round"/>')
@@ -156,15 +218,13 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
             if j == len(coords) - 1:
                 sol_s = f"{it.get('sol_practical_pct', 0.0):.0f}%"
                 lbl_str = f"{_trunc(it['name'], 34)} ({sol_s})"
-                est_w = len(lbl_str) * 6.0
-                if x + 8.0 + est_w > pl + pw - 4.0:
-                    series_elems.append(
-                        f'<text x="{x-8:.1f}" y="{y-4:.1f}" font-size="10.5" font-weight="500" fill="{col}" text-anchor="end">{_esc(lbl_str)}</text>'
-                    )
-                else:
-                    series_elems.append(
-                        f'<text x="{x+7:.1f}" y="{y-4:.1f}" font-size="10.5" font-weight="500" fill="{col}">{_esc(lbl_str)}</text>'
-                    )
+                tx, ty, anchor, (bx0, by0, bx1, by1) = _place_label(x, y, lbl_str)
+                anchor_attr = ' text-anchor="end"' if anchor == "end" else ""
+                label_elems.append(
+                    f'<rect x="{bx0:.1f}" y="{by0:.1f}" width="{bx1 - bx0:.1f}" height="{by1 - by0:.1f}" rx="3" fill="#FAF9F5" fill-opacity="0.90" stroke="#E7E5DF" stroke-width="0.6"/>'
+                    f'<text x="{tx:.1f}" y="{ty:.1f}" font-size="10.2" font-weight="500" fill="{col}"{anchor_attr}>{_esc(lbl_str)}</text>'
+                )
+    series_elems.extend(label_elems)
 
     return f"""<svg viewBox="0 0 {W} {H}" width="{W}" height="{H}" xmlns="http://www.w3.org/2000/svg">
   <rect width="{W}" height="{H}" fill="#FAF9F5" rx="8"/>

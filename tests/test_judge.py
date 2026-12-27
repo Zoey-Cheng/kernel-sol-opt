@@ -290,6 +290,7 @@ def test_auto_derive_ai_tf_high_ai_svg_3d_truncation_and_gpu_validation(tmp_path
     svg_2d = Path(s1["artifacts"]["svg"]).read_text(encoding="utf-8")
     assert ">10000</text>" in svg_2d
     assert 'text-anchor="end"' in svg_2d
+    assert 'fill-opacity="0.90"' in svg_2d
 
     # Multi-GPU JSON without top-level gpu -> clear ValueError (never raw KeyError)
     r_multi = {"round": 1, "items": [{"id": "a", "gpu": "h100_sxm"}, {"id": "b", "gpu": "h20"}]}
