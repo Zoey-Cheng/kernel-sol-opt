@@ -288,6 +288,7 @@ def init_window_state(
                 "archived_hypotheses": [],
                 "best_speedup": 1.0,
                 "best_sol_practical_pct": None,
+                "best_sol_theo_pct": None,
                 "best_ratio": None,
                 "depends_files": list(t.get("depends_files", [])),
                 "trajectory": [],
@@ -442,6 +443,8 @@ def sync_round_to_state(
             rec["best_speedup"] = sp_val
             if it.get("sol_practical_pct") is not None:
                 rec["best_sol_practical_pct"] = it["sol_practical_pct"]
+            if it.get("sol_theo_pct") is not None:
+                rec["best_sol_theo_pct"] = it["sol_theo_pct"]
             if it.get("ratio_vs_practical_overlap") is not None:
                 rec["best_ratio"] = it["ratio_vs_practical_overlap"]
 

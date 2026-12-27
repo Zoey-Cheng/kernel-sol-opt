@@ -164,27 +164,36 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
         return ox * oy
 
     def _place_label(x: float, y: float, text_str: str) -> tuple[float, float, str, tuple[float, float, float, float]]:
-        est_w = max(48.0, len(text_str) * 5.8 + 8.0)
-        est_h = 15.0
-        # Candidate offsets: (dx, dy_baseline, anchor)
+        est_w = max(52.0, len(text_str) * 6.0 + 10.0)
+        est_h = 16.0
+        pad = 2.0
+        # 16 staggered candidate offsets across +-6..+-62 px to avoid dense 8-target overlap
         cands = [
             (8.0, -6.0, "start"),
             (8.0, 14.0, "start"),
             (-8.0, -6.0, "end"),
             (-8.0, 14.0, "end"),
-            (8.0, -22.0, "start"),
-            (8.0, 28.0, "start"),
-            (-8.0, -22.0, "end"),
-            (-8.0, 28.0, "end"),
+            (8.0, -24.0, "start"),
+            (8.0, 32.0, "start"),
+            (-8.0, -24.0, "end"),
+            (-8.0, 32.0, "end"),
+            (8.0, -42.0, "start"),
+            (8.0, 50.0, "start"),
+            (-8.0, -42.0, "end"),
+            (-8.0, 50.0, "end"),
+            (8.0, -60.0, "start"),
+            (8.0, 68.0, "start"),
+            (-8.0, -60.0, "end"),
+            (-8.0, 68.0, "end"),
         ]
         best = None
         best_cost = float("inf")
         for dx, dy, anchor in cands:
             tx = x + dx
             ty = y + dy
-            bx0 = tx - 3.0 if anchor == "start" else tx - est_w + 3.0
+            bx0 = tx - 4.0 if anchor == "start" else tx - est_w + 4.0
             bx1 = bx0 + est_w
-            by0 = ty - 11.5
+            by0 = ty - 12.0
             by1 = by0 + est_h
             # Heavy penalty for escaping plot frame
             oob = (
@@ -193,16 +202,18 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
                 + max(0.0, pt - by0)
                 + max(0.0, by1 - (pt + ph - 2.0))
             )
-            box = (bx0, by0, bx1, by1)
-            ov = sum(_overlap_area(box, occ) for occ in occupied)
-            cost = oob * 1000.0 + ov
+            padded_box = (bx0 - pad, by0 - pad, bx1 + pad, by1 + pad)
+            ov = sum(_overlap_area(padded_box, occ) for occ in occupied)
+            dist_pen = (abs(dy) * 0.05) if ov == 0.0 and oob == 0.0 else 0.0
+            cost = oob * 1000.0 + ov + dist_pen
             if cost < best_cost:
                 best_cost = cost
-                best = (tx, ty, anchor, box)
-                if cost == 0.0:
+                best = (tx, ty, anchor, (bx0, by0, bx1, by1))
+                if ov == 0.0 and oob == 0.0 and abs(dy) <= 14.0:
                     break
         assert best is not None
-        occupied.append(best[3])
+        bx0, by0, bx1, by1 = best[3]
+        occupied.append((bx0 - pad, by0 - pad, bx1 + pad, by1 + pad))
         return best
 
     series_elems = []
@@ -220,8 +231,14 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
                 lbl_str = f"{_trunc(it['name'], 34)} ({sol_s})"
                 tx, ty, anchor, (bx0, by0, bx1, by1) = _place_label(x, y, lbl_str)
                 anchor_attr = ' text-anchor="end"' if anchor == "end" else ""
+                leader = ""
+                if abs(ty - y) > 18.0:
+                    lx = bx0 if anchor == "start" else bx1
+                    ly = (by0 + by1) / 2.0
+                    leader = f'<line x1="{x:.1f}" y1="{y:.1f}" x2="{lx:.1f}" y2="{ly:.1f}" stroke="{col}" stroke-width="0.9" stroke-opacity="0.45" stroke-dasharray="2 2"/>'
                 label_elems.append(
-                    f'<rect x="{bx0:.1f}" y="{by0:.1f}" width="{bx1 - bx0:.1f}" height="{by1 - by0:.1f}" rx="3" fill="#FAF9F5" fill-opacity="0.90" stroke="#E7E5DF" stroke-width="0.6"/>'
+                    f'{leader}'
+                    f'<rect x="{bx0:.1f}" y="{by0:.1f}" width="{bx1 - bx0:.1f}" height="{by1 - by0:.1f}" rx="3" fill="#FAF9F5" fill-opacity="0.92" stroke="#E7E5DF" stroke-width="0.6"/>'
                     f'<text x="{tx:.1f}" y="{ty:.1f}" font-size="10.2" font-weight="500" fill="{col}"{anchor_attr}>{_esc(lbl_str)}</text>'
                 )
     series_elems.extend(label_elems)
@@ -299,7 +316,14 @@ def write_round_report(
         if it.get("category") == "comm_3d":
             metric = f"{it.get('ratio_vs_practical_overlap', 0.0):.2f}x ideal" if it.get("ratio_vs_practical_overlap") else "pending"
         else:
-            metric = f"{it.get('sol_practical_pct', 0.0):.1f}% prac (theo {it.get('sol_theo_pct', 0.0):.1f}%)"
+            sp_val = it.get("sol_practical_pct")
+            st_val = it.get("sol_theo_pct")
+            if sp_val is None:
+                metric = "pending"
+            elif st_val is not None:
+                metric = f"{float(sp_val):.1f}% prac (theo {float(st_val):.1f}%)"
+            else:
+                metric = f"{float(sp_val):.1f}% prac"
         rows.append(
             f'<tr><td>{it["name"]}</td><td>{metric}</td><td>{float(it.get("speedup", 1.0)):.2f}x</td>'
             f'<td><span class="b {sc}">{it["status"]}</span></td><td>{it.get("reason", "")}</td></tr>'

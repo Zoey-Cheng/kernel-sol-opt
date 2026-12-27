@@ -669,6 +669,7 @@ def judge_round(
                         "reason": "Inherited LOCKED target from durable state",
                         "speedup": float(mrec.get("best_speedup", 1.0)),
                         "sol_practical_pct": mrec.get("best_sol_practical_pct"),
+                        "sol_theo_pct": mrec.get("best_sol_theo_pct"),
                         "ratio_vs_practical_overlap": mrec.get("best_ratio"),
                         "floor_revision": int(mrec.get("floor_revision", 1)),
                         "inherited": True,
