@@ -26,11 +26,11 @@ Orchestrate multi-window GPU kernel optimization through one single-source confi
 
 > Do **not** preload `merge_s3_release.md` while actively iterating in S0-S2.
 
-## Unified `kso` CLI Reference (11 Commands)
+## Unified `kso` CLI Reference (12 Commands)
 
 | Command | Purpose |
 |---|---|
-| `kso install --target claude\|antigravity\|agents\|all [--with-hooks]` | Install packaged skills and optional multi-window stop hook |
+| `kso install --target claude\|antigravity\|agents\|all [--with-hooks]` | Install packaged skills and optional stop/context hooks |
 | `kso init --template [--out kso.yaml]` | Scaffold single-source `kso.yaml` v3 workspace contract |
 | `kso init --config kso.yaml --window <tag> --session <id>` | Lock `contract_sha256`, acquire lease, initialize `(target, gpu)` ledger |
 | `kso next --config kso.yaml --window <tag> [--session <id>]` | Resume, print status, and promote up to 2 `ACTIVE` targets |
@@ -39,6 +39,7 @@ Orchestrate multi-window GPU kernel optimization through one single-source confi
 | `kso audit --config kso.yaml [--window <tag>]` | Enforce `owned_files`, `forbidden_files`, env prefixes, anti-synthetic rules |
 | `kso board --config kso.yaml` | Regenerate multi-window HTML board (`Cleared X/N`) |
 | `kso override <r0-ready\|reopen\|reopen-affected\|block\|escalate\|abort> ...` | Audited state transitions (reopen invalidates stale S3 gates) |
-| `kso lease <acquire\|renew\|release\|handoff\|claim> ...` | Manage single-writer session lease and warm context handoff |
+| `kso lease <acquire\|renew\|release\|handoff\|claim> ...` | Manage single-writer fenced lease (`--handoff-token` for claim) |
+| `kso handoff <status\|job\|prepare\|execute\|rollback> ...` | Check context health (`EXIT 0/10/11/12`), track detached GPU jobs, fence & rotate sessions |
 | `kso check-stop --config kso.yaml --window <tag>` | Fail-closed GPU release gate (`EXIT=0` only when S2 cleared AND S3 gates valid) |
 | `kso sol --spec <op.yaml>` | Standalone theoretical & practical SOL calculator |

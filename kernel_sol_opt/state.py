@@ -14,6 +14,7 @@ Key invariants (post Round 1 & Round 2 adversarial audit):
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -21,7 +22,12 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from kernel_sol_opt.audit import path_matches_rule
 from kernel_sol_opt.config import (
@@ -77,6 +83,36 @@ def git_snapshot(worktree: Path | None, ignore_paths: list[Path] | None = None) 
         "head": r_head.stdout.strip() if r_head.returncode == 0 else "UNKNOWN",
         "dirty": dirty,
     }
+
+
+def detect_runtime_session_id(explicit: str | None = None) -> str | None:
+    """Resolve current host runtime UUID (Antigravity / Claude Code) for hook isolation."""
+    if explicit and explicit.strip():
+        return explicit.strip()
+    for env_key in ("ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_SESSION_ID", "KSO_RUNTIME_SESSION_ID"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return None
+
+
+@contextmanager
+def state_lock(state_path: Path) -> Iterator[None]:
+    """Serialize read-modify-write state transitions with an advisory POSIX file lock."""
+    lock_path = state_path.parent / f".{state_path.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:  # pragma: no cover - non-POSIX fallback
+        yield
+        return
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _atomic_write(path: Path, doc: dict[str, Any]) -> None:
@@ -136,12 +172,19 @@ def _check_contract_integrity(state: dict[str, Any], cfg: dict[str, Any]) -> lis
 
 
 def _require_lease(state: dict[str, Any], session_id: str | None, auto_renew: bool = True, ttl_sec: int = 3600) -> None:
-    """Enforce single-writer token lease on all mutations (empty --session rejected when active [F3])."""
+    """Enforce single-writer fenced lease on all mutations (expired handoff NEVER auto-unfences)."""
     lease = state.get("lease") or {}
+    if lease.get("fenced"):
+        raise KsoStateError(
+            "LEASE_FENCED: window is fenced pending successor handoff claim or explicit rollback",
+            exit_code=EXIT_LEASE_CONFLICT,
+            code="LEASE_FENCED",
+        )
     holder = lease.get("session_id")
     expires_at = float(lease.get("expires_at", 0.0))
     now = _now_ts()
     active = bool(holder and expires_at > now)
+    gen = max(1, int(lease.get("generation", 1)))
 
     if active:
         if not session_id or session_id != holder:
@@ -153,6 +196,11 @@ def _require_lease(state: dict[str, Any], session_id: str | None, auto_renew: bo
         if auto_renew:
             lease["expires_at"] = now + ttl_sec
             lease["renewed_at"] = _now_iso()
+            lease["generation"] = gen
+            if not lease.get("runtime_session_id"):
+                rt_sid = detect_runtime_session_id()
+                if rt_sid:
+                    lease["runtime_session_id"] = rt_sid
             state["lease"] = lease
     else:
         if not session_id:
@@ -163,10 +211,16 @@ def _require_lease(state: dict[str, Any], session_id: str | None, auto_renew: bo
             )
         state["lease"] = {
             "session_id": session_id,
+            "runtime_session_id": detect_runtime_session_id(),
+            "generation": gen,
             "acquired_at": _now_iso(),
             "renewed_at": _now_iso(),
             "expires_at": now + ttl_sec,
             "handoff_pending": False,
+            "fenced": False,
+            "handoff_token": None,
+            "handoff_expires_at": None,
+            "successor_id": None,
         }
 
 
@@ -250,132 +304,176 @@ def init_window_state(
     max_active: int = 2,
     ttl_sec: int = 3600,
     force: bool = False,
+    runtime_session_id: str | None = None,
 ) -> dict[str, Any]:
     sp = state_path_for_window(cfg, window_tag)
-    if sp.is_file() and not force:
-        raise KsoStateError(f"State already exists at {sp}; use `kso next` or pass --force", code="ALREADY_INITIALIZED")
-    w = get_window(cfg, window_tag)
-    wt = worktree_for_window(cfg, window_tag)
-    req_gates = required_s3_gates(cfg, window_tag)
+    with state_lock(sp):
+        if sp.is_file() and not force:
+            raise KsoStateError(f"State already exists at {sp}; use `kso next` or pass --force", code="ALREADY_INITIALIZED")
+        w = get_window(cfg, window_tag)
+        wt = worktree_for_window(cfg, window_tag)
+        req_gates = required_s3_gates(cfg, window_tag)
 
-    matrix: dict[str, dict[str, Any]] = {}
-    active_count = 0
-    for t in w["targets"]:
-        tid = str(t["id"])
-        gpus = [str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])]
-        needs_r0 = bool(t.get("needs_r0_bringup", False))
-        for g in gpus:
-            key = f"{tid}::{g}"
-            if needs_r0:
-                init_status = "R0_PENDING"
-            elif active_count < max_active:
-                init_status = "ACTIVE"
-                active_count += 1
-            else:
-                init_status = "QUEUED"
-            matrix[key] = {
-                "target_id": tid,
-                "name": str(t.get("name") or tid),
-                "gpu": g,
-                "category": str(t.get("category", "single_2d")),
-                "priority": str(t.get("priority", "P1")).upper(),
-                "status": init_status,
-                "judge_status": None,
-                "floor_revision": 1,
-                "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)),
-                "budget_used_rounds": 0,
-                "hypotheses_tried": [],
-                "archived_hypotheses": [],
-                "best_speedup": 1.0,
-                "best_sol_practical_pct": None,
-                "best_sol_theo_pct": None,
-                "best_ratio": None,
-                "depends_files": list(t.get("depends_files", [])),
-                "trajectory": [],
-            }
+        matrix: dict[str, dict[str, Any]] = {}
+        active_count = 0
+        for t in w["targets"]:
+            tid = str(t["id"])
+            gpus = [str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])]
+            needs_r0 = bool(t.get("needs_r0_bringup", False))
+            for g in gpus:
+                key = f"{tid}::{g}"
+                if needs_r0:
+                    init_status = "R0_PENDING"
+                elif active_count < max_active:
+                    init_status = "ACTIVE"
+                    active_count += 1
+                else:
+                    init_status = "QUEUED"
+                matrix[key] = {
+                    "target_id": tid,
+                    "name": str(t.get("name") or tid),
+                    "gpu": g,
+                    "category": str(t.get("category", "single_2d")),
+                    "priority": str(t.get("priority", "P1")).upper(),
+                    "status": init_status,
+                    "judge_status": None,
+                    "floor_revision": 1,
+                    "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)),
+                    "budget_used_rounds": 0,
+                    "hypotheses_tried": [],
+                    "archived_hypotheses": [],
+                    "best_speedup": 1.0,
+                    "best_sol_practical_pct": None,
+                    "best_sol_theo_pct": None,
+                    "best_ratio": None,
+                    "depends_files": list(t.get("depends_files", [])),
+                    "trajectory": [],
+                }
 
+        now = _now_ts()
+        rt_sid = detect_runtime_session_id(runtime_session_id)
+        state: dict[str, Any] = {
+            "schema_version": 3,
+            "project": cfg["project"]["name"],
+            "window_tag": window_tag,
+            "config_path": cfg["_config_path"],
+            "state_dir": str(resolve_cfg_path(cfg, cfg.get("paths", {}).get("runs_dir", "./kso_runs"))),
+            "worktree": str(wt),
+            "contract_sha256": compute_contract_sha256(cfg, window_tag),
+            "ops_sha256": compute_ops_sha256(cfg, window_tag),
+            "required_s3_gates": req_gates,
+            "stage": "S0_INTAKE",
+            "campaign_status": "ACTIVE",
+            "allow_gpu_release": False,
+            "aborted_by_human": False,
+            "lease": {
+                "session_id": session_id,
+                "runtime_session_id": rt_sid,
+                "generation": 1,
+                "acquired_at": _now_iso(),
+                "renewed_at": _now_iso(),
+                "expires_at": now + ttl_sec,
+                "handoff_pending": False,
+                "fenced": False,
+                "handoff_token": None,
+                "handoff_expires_at": None,
+                "successor_id": None,
+            },
+            "inflight_jobs": {},
+            "session_history": [],
+            "target_matrix": matrix,
+            "round_ledger": [],
+            "verification_gates": {},
+            "audit_log": [{"at": _now_iso(), "event": "init", "session_id": session_id, "generation": 1}],
+            "updated_at": _now_iso(),
+        }
+        recompute_summary(state, wt)
+        _atomic_write(sp, state)
+        return state
+
+
+def _classify_inflight_jobs(state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (pending_harvestable_jobs, active_keepalives), tagging overdue jobs without killing."""
+    jobs = state.get("inflight_jobs") or {}
     now = _now_ts()
-    state: dict[str, Any] = {
-        "schema_version": 3,
-        "project": cfg["project"]["name"],
-        "window_tag": window_tag,
-        "config_path": cfg["_config_path"],
-        "state_dir": str(resolve_cfg_path(cfg, cfg.get("paths", {}).get("runs_dir", "./kso_runs"))),
-        "worktree": str(wt),
-        "contract_sha256": compute_contract_sha256(cfg, window_tag),
-        "ops_sha256": compute_ops_sha256(cfg, window_tag),
-        "required_s3_gates": req_gates,
-        "stage": "S0_INTAKE",
-        "campaign_status": "ACTIVE",
-        "allow_gpu_release": False,
-        "aborted_by_human": False,
-        "lease": {
-            "session_id": session_id,
-            "acquired_at": _now_iso(),
-            "renewed_at": _now_iso(),
-            "expires_at": now + ttl_sec,
-            "handoff_pending": False,
-        },
-        "target_matrix": matrix,
-        "round_ledger": [],
-        "verification_gates": {},
-        "audit_log": [{"at": _now_iso(), "event": "init", "session_id": session_id}],
-        "updated_at": _now_iso(),
-    }
-    recompute_summary(state, wt)
-    _atomic_write(sp, state)
-    return state
+    harvestable: list[dict[str, Any]] = []
+    keepalives: list[dict[str, Any]] = []
+    for jid, rec in jobs.items():
+        if not isinstance(rec, dict):
+            continue
+        st = str(rec.get("status", "running")).lower()
+        if st in ("completed", "failed", "cancelled"):
+            continue
+        started_ts = float(rec.get("started_ts", 0.0) or 0.0)
+        timeout_sec = float(rec.get("timeout_sec", 0.0) or 0.0)
+        if started_ts > 0 and timeout_sec > 0 and (now - started_ts) > timeout_sec and st != "stale_check_required":
+            rec["status"] = "STALE_CHECK_REQUIRED"
+        entry = dict(rec)
+        entry.setdefault("job_id", jid)
+        if str(rec.get("kind", "")).lower() == "keepalive":
+            keepalives.append(entry)
+        else:
+            harvestable.append(entry)
+    return harvestable, keepalives
 
 
 def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = None, max_active: int = 2) -> dict[str, Any]:
     """Combined resume + status + active-target promotion (`kso next`)."""
     sp = state_path_for_window(cfg, window_tag)
-    state = load_state(sp)
-    warnings = _check_contract_integrity(state, cfg)
-    wt = worktree_for_window(cfg, window_tag)
-    if session_id:
-        _require_lease(state, session_id, auto_renew=True)
+    with state_lock(sp):
+        state = load_state(sp)
+        warnings = _check_contract_integrity(state, cfg)
+        wt = worktree_for_window(cfg, window_tag)
+        if session_id:
+            _require_lease(state, session_id, auto_renew=True)
 
-    matrix = state["target_matrix"]
-    # Promote REOPEN / QUEUED up to max_active when caller owns the lease
-    active_keys = [k for k, r in matrix.items() if r["status"] in ("ACTIVE", "REOPEN")]
-    if session_id and len(active_keys) < max_active:
-        prio_rank = {"P0": 0, "P1": 1, "P2": 2}
-        queued = sorted(
-            (k for k, r in matrix.items() if r["status"] == "QUEUED"),
-            key=lambda k: (prio_rank.get(matrix[k]["priority"], 9), k),
-        )
-        for k in queued[: max_active - len(active_keys)]:
-            matrix[k]["status"] = "ACTIVE"
-            active_keys.append(k)
+        matrix = state["target_matrix"]
+        # Promote REOPEN / QUEUED up to max_active when caller owns the lease
+        active_keys = [k for k, r in matrix.items() if r["status"] in ("ACTIVE", "REOPEN")]
+        if session_id and len(active_keys) < max_active:
+            prio_rank = {"P0": 0, "P1": 1, "P2": 2}
+            queued = sorted(
+                (k for k, r in matrix.items() if r["status"] == "QUEUED"),
+                key=lambda k: (prio_rank.get(matrix[k]["priority"], 9), k),
+            )
+            for k in queued[: max_active - len(active_keys)]:
+                matrix[k]["status"] = "ACTIVE"
+                active_keys.append(k)
 
-    recompute_summary(state, wt)
-    state["updated_at"] = _now_iso()
-    if session_id:
-        _atomic_write(sp, state)
+        pending_jobs, active_keepalives = _classify_inflight_jobs(state)
+        recompute_summary(state, wt)
+        state["updated_at"] = _now_iso()
+        if session_id:
+            _atomic_write(sp, state)
 
-    r0_pending = [k for k, r in matrix.items() if r["status"] == "R0_PENDING"]
-    if state["allow_gpu_release"]:
-        next_action = "All targets cleared and S3 gates verified; run `kso check-stop` and release GPUs."
-    elif state["summary"]["s2_cleared"]:
-        miss_lvls = [m["level"] for m in state["summary"]["missing_s3_gates"]]
-        next_action = f"S2 cleared; run `kso gate --level <L>` for missing S3 gates: {miss_lvls}"
-    elif r0_pending and not active_keys:
-        next_action = f"Complete R0 correctness bring-up for {r0_pending}, then `kso override r0-ready`."
-    else:
-        next_action = f"Profile & optimize active targets {active_keys}, then run `kso round`."
+        r0_pending = [k for k, r in matrix.items() if r["status"] == "R0_PENDING"]
+        if pending_jobs:
+            jids = [j["job_id"] for j in pending_jobs]
+            next_action = f"Poll/harvest in-flight detached GPU jobs {jids} before dispatching new runs."
+        elif state["allow_gpu_release"]:
+            next_action = "All targets cleared and S3 gates verified; run `kso check-stop` and release GPUs."
+        elif state["summary"]["s2_cleared"]:
+            miss_lvls = [m["level"] for m in state["summary"]["missing_s3_gates"]]
+            next_action = f"S2 cleared; run `kso gate --level <L>` for missing S3 gates: {miss_lvls}"
+        elif r0_pending and not active_keys:
+            next_action = f"Complete R0 correctness bring-up for {r0_pending}, then `kso override r0-ready`."
+        else:
+            next_action = f"Profile & optimize active targets {active_keys}, then run `kso round`."
 
-    return {
-        "window_tag": window_tag,
-        "stage": state["stage"],
-        "campaign_status": state["campaign_status"],
-        "allow_gpu_release": state["allow_gpu_release"],
-        "summary": state["summary"],
-        "active_targets": active_keys,
-        "r0_pending": r0_pending,
-        "next_action": next_action,
-        "warnings": warnings,
-    }
+        return {
+            "window_tag": window_tag,
+            "stage": state["stage"],
+            "campaign_status": state["campaign_status"],
+            "allow_gpu_release": state["allow_gpu_release"],
+            "summary": state["summary"],
+            "lease": state.get("lease"),
+            "active_targets": active_keys,
+            "r0_pending": r0_pending,
+            "pending_inflight_jobs": pending_jobs,
+            "active_keepalives": active_keepalives,
+            "next_action": next_action,
+            "warnings": warnings,
+        }
 
 
 def sync_round_to_state(
@@ -386,6 +484,17 @@ def sync_round_to_state(
 ) -> dict[str, Any]:
     """Ingest judge_round output atomically into state (never flips QUEUED/R0_PENDING [F2, F3, R2-2])."""
     sp = state_path_for_window(cfg, window_tag)
+    with state_lock(sp):
+        return _sync_round_to_state_unlocked(cfg, sp, window_tag, session_id, summary)
+
+
+def _sync_round_to_state_unlocked(
+    cfg: dict[str, Any],
+    sp: Path,
+    window_tag: str,
+    session_id: str,
+    summary: dict[str, Any],
+) -> dict[str, Any]:
     state = load_state(sp)
     _check_contract_integrity(state, cfg)
     _require_lease(state, session_id, auto_renew=True)
@@ -507,26 +616,27 @@ def record_gate_result(
     manifest_sha: str | None = None,
 ) -> dict[str, Any]:
     sp = state_path_for_window(cfg, window_tag)
-    state = load_state(sp)
-    _check_contract_integrity(state, cfg)
-    _require_lease(state, session_id, auto_renew=True)
-    wt = worktree_for_window(cfg, window_tag)
-    snap = git_snapshot(wt, ignore_paths=_kso_ignore_paths(state))
+    with state_lock(sp):
+        state = load_state(sp)
+        _check_contract_integrity(state, cfg)
+        _require_lease(state, session_id, auto_renew=True)
+        wt = worktree_for_window(cfg, window_tag)
+        snap = git_snapshot(wt, ignore_paths=_kso_ignore_paths(state))
 
-    state.setdefault("verification_gates", {})[level] = {
-        "status": "passed" if passed else "failed",
-        "exit_code": int(exit_code),
-        "cmd": cmd,
-        "git_head": snap["head"],
-        "dirty": snap["dirty"],
-        "manifest_sha256": manifest_sha,
-        "at": _now_iso(),
-    }
-    state.setdefault("audit_log", []).append({"at": _now_iso(), "event": "gate", "level": level, "passed": passed, "head": snap["head"][:8]})
-    recompute_summary(state, wt)
-    state["updated_at"] = _now_iso()
-    _atomic_write(sp, state)
-    return state
+        state.setdefault("verification_gates", {})[level] = {
+            "status": "passed" if passed else "failed",
+            "exit_code": int(exit_code),
+            "cmd": cmd,
+            "git_head": snap["head"],
+            "dirty": snap["dirty"],
+            "manifest_sha256": manifest_sha,
+            "at": _now_iso(),
+        }
+        state.setdefault("audit_log", []).append({"at": _now_iso(), "event": "gate", "level": level, "passed": passed, "head": snap["head"][:8]})
+        recompute_summary(state, wt)
+        state["updated_at"] = _now_iso()
+        _atomic_write(sp, state)
+        return state
 
 
 def lease_action(
@@ -536,43 +646,103 @@ def lease_action(
     session_id: str,
     ttl_sec: int = 3600,
     reason: str = "",
+    handoff_token: str | None = None,
+    runtime_session_id: str | None = None,
 ) -> dict[str, Any]:
     sp = state_path_for_window(cfg, window_tag)
-    state = load_state(sp)
-    _check_contract_integrity(state, cfg)
-    now = _now_ts()
-    lease = state.get("lease") or {}
-    holder = lease.get("session_id")
-    active = bool(holder and float(lease.get("expires_at", 0.0)) > now)
+    with state_lock(sp):
+        state = load_state(sp)
+        _check_contract_integrity(state, cfg)
+        now = _now_ts()
+        lease = state.get("lease") or {}
+        holder = lease.get("session_id")
+        active = bool(holder and float(lease.get("expires_at", 0.0)) > now)
+        gen = max(1, int(lease.get("generation", 1)))
+        req_token = lease.get("handoff_token")
+        rt_sid = detect_runtime_session_id(runtime_session_id)
 
-    if action in ("acquire", "claim"):
-        if active and holder != session_id and not lease.get("handoff_pending"):
-            raise KsoStateError(f"LEASE_HELD_BY_OTHER: '{holder}' holds active lease", exit_code=EXIT_LEASE_CONFLICT, code="LEASE_HELD_BY_OTHER")
-        state["lease"] = {
-            "session_id": session_id,
-            "acquired_at": _now_iso(),
-            "renewed_at": _now_iso(),
-            "expires_at": now + ttl_sec,
-            "handoff_pending": False,
-        }
-    elif action == "renew":
-        _require_lease(state, session_id, auto_renew=True, ttl_sec=ttl_sec)
-    elif action == "handoff":
-        _require_lease(state, session_id, auto_renew=False)
-        lease["handoff_pending"] = True
-        lease["handoff_reason"] = reason or "context_rotation"
-        lease["handoff_at"] = _now_iso()
-        state["lease"] = lease
-    elif action == "release":
-        _require_lease(state, session_id, auto_renew=False)
-        state["lease"] = {"session_id": None, "expires_at": 0.0, "handoff_pending": False, "released_at": _now_iso()}
-    else:
-        raise KsoStateError(f"Unknown lease action: {action}")
+        if action in ("acquire", "claim"):
+            if req_token:
+                if not handoff_token or handoff_token != req_token:
+                    raise KsoStateError(
+                        "HANDOFF_TOKEN_REQUIRED: fenced handoff requires matching --handoff-token",
+                        exit_code=EXIT_LEASE_CONFLICT,
+                        code="HANDOFF_TOKEN_REQUIRED",
+                    )
+            elif lease.get("fenced"):
+                raise KsoStateError(
+                    "LEASE_FENCED: window is fenced without token; run explicit rollback or pass valid token",
+                    exit_code=EXIT_LEASE_CONFLICT,
+                    code="LEASE_FENCED",
+                )
+            elif active and holder != session_id and not lease.get("handoff_pending"):
+                raise KsoStateError(
+                    f"LEASE_HELD_BY_OTHER: '{holder}' holds active lease",
+                    exit_code=EXIT_LEASE_CONFLICT,
+                    code="LEASE_HELD_BY_OTHER",
+                )
 
-    state.setdefault("audit_log", []).append({"at": _now_iso(), "event": f"lease_{action}", "session_id": session_id})
-    state["updated_at"] = _now_iso()
-    _atomic_write(sp, state)
-    return state["lease"]
+            was_handoff = bool(lease.get("handoff_pending") or lease.get("fenced"))
+            new_gen = gen + 1 if (was_handoff or (holder and holder != session_id)) else gen
+            if was_handoff and holder:
+                hist = list(state.get("session_history") or [])
+                hist.append(
+                    {
+                        "generation": gen,
+                        "session_id": holder,
+                        "runtime_session_id": lease.get("runtime_session_id"),
+                        "claimed_by": session_id,
+                        "claimed_runtime_session_id": rt_sid,
+                        "reason": lease.get("handoff_reason") or "handoff",
+                        "at": _now_iso(),
+                    }
+                )
+                state["session_history"] = hist[-20:]
+            state["lease"] = {
+                "session_id": session_id,
+                "runtime_session_id": rt_sid,
+                "generation": new_gen,
+                "acquired_at": _now_iso(),
+                "renewed_at": _now_iso(),
+                "expires_at": now + ttl_sec,
+                "handoff_pending": False,
+                "fenced": False,
+                "handoff_token": None,
+                "handoff_expires_at": None,
+                "successor_id": None,
+            }
+        elif action == "renew":
+            _require_lease(state, session_id, auto_renew=True, ttl_sec=ttl_sec)
+        elif action == "handoff":
+            _require_lease(state, session_id, auto_renew=False)
+            lease["handoff_pending"] = True
+            lease["handoff_reason"] = reason or "context_rotation"
+            lease["handoff_at"] = _now_iso()
+            lease["generation"] = gen
+            state["lease"] = lease
+        elif action == "release":
+            _require_lease(state, session_id, auto_renew=False)
+            state["lease"] = {
+                "session_id": None,
+                "runtime_session_id": None,
+                "generation": gen,
+                "expires_at": 0.0,
+                "handoff_pending": False,
+                "fenced": False,
+                "handoff_token": None,
+                "handoff_expires_at": None,
+                "successor_id": None,
+                "released_at": _now_iso(),
+            }
+        else:
+            raise KsoStateError(f"Unknown lease action: {action}")
+
+        state.setdefault("audit_log", []).append(
+            {"at": _now_iso(), "event": f"lease_{action}", "session_id": session_id, "generation": state["lease"].get("generation", gen)}
+        )
+        state["updated_at"] = _now_iso()
+        _atomic_write(sp, state)
+        return state["lease"]
 
 
 def override_action(
@@ -589,6 +759,26 @@ def override_action(
     extend_budget: int = 0,
 ) -> dict[str, Any]:
     sp = state_path_for_window(cfg, window_tag)
+    with state_lock(sp):
+        return _override_action_unlocked(
+            cfg, sp, window_tag, action, session_id, target_id, gpu, reason, confirm_file, changed_files, apply, extend_budget
+        )
+
+
+def _override_action_unlocked(
+    cfg: dict[str, Any],
+    sp: Path,
+    window_tag: str,
+    action: str,
+    session_id: str,
+    target_id: str | None = None,
+    gpu: str | None = None,
+    reason: str = "",
+    confirm_file: str | None = None,
+    changed_files: list[str] | None = None,
+    apply: bool = False,
+    extend_budget: int = 0,
+) -> dict[str, Any]:
     state = load_state(sp)
     _check_contract_integrity(state, cfg)
     _require_lease(state, session_id, auto_renew=True)
@@ -700,16 +890,17 @@ def override_action(
 def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
     """Fail-closed GPU release check: returns exit_code=0 ONLY when S2 cleared AND S3 gates valid [B1, B3]."""
     sp = state_path_for_window(cfg, window_tag)
-    state = load_state(sp)
-    _check_contract_integrity(state, cfg)
-    wt = worktree_for_window(cfg, window_tag)
-    recompute_summary(state, wt)
-    _atomic_write(sp, state)
-    allowed = bool(state["allow_gpu_release"])
-    return {
-        "exit_code": EXIT_OK if allowed else EXIT_CONTRACT_OR_GATE,
-        "allow_gpu_release": allowed,
-        "stage": state["stage"],
-        "campaign_status": state["campaign_status"],
-        "summary": state["summary"],
-    }
+    with state_lock(sp):
+        state = load_state(sp)
+        _check_contract_integrity(state, cfg)
+        wt = worktree_for_window(cfg, window_tag)
+        recompute_summary(state, wt)
+        _atomic_write(sp, state)
+        allowed = bool(state["allow_gpu_release"])
+        return {
+            "exit_code": EXIT_OK if allowed else EXIT_CONTRACT_OR_GATE,
+            "allow_gpu_release": allowed,
+            "stage": state["stage"],
+            "campaign_status": state["campaign_status"],
+            "summary": state["summary"],
+        }

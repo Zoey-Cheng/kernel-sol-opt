@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kernel-sol-opt"
-version = "0.3.0"
+version = "0.4.0"
 description = "Hardware-grounded 2D+3D Speed-of-Light (SOL) Roofline optimization, live visual boards, and fail-closed verification harness for GPU kernels."
 readme = "README.md"
 license = { text = "MIT" }

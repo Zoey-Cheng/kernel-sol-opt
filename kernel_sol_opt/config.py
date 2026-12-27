@@ -13,6 +13,24 @@ VALID_TRACKS = ("forward_0ulp", "backward_tol")
 VALID_PRIORITIES = ("P0", "P1", "P2")
 VALID_COMM_MODES = ("ce_sharp", "sm_only")
 VALID_GATE_LEVELS = ("L0_STATIC", "L1_OP_2D", "L2_OP_3D", "L3_ENGINE_INFER", "L3_ENGINE_TRAIN", "L4_E2E")
+VALID_SESSION_RUNTIMES = ("auto", "antigravity", "claude", "cmd", "manual")
+
+DEFAULT_SESSION_CFG: dict[str, Any] = {
+    "max_compactions": 4,
+    "warn_ctx_tokens": 380000,
+    "hard_ctx_tokens": 440000,
+    "max_steps": 1200,
+    "min_steps_before_rotate": 10,
+    "min_cooldown_sec": 180,
+    "max_rotations": 12,
+    "handoff_ttl_sec": 300,
+    "runtime": "auto",
+    "auto_spawn": False,
+    "model": None,
+    "environment_id": None,
+    "spawn_cmd": None,
+    "sessions_index_file": None,
+}
 
 
 def _canonical_sha256(obj: Any) -> str:
@@ -95,6 +113,32 @@ def validate_kso_config(cfg: dict[str, Any]) -> None:
         if not isinstance(g, dict) or not str(g.get("cmd", "")).strip():
             raise ValueError(f"Gate '{lvl}' requires a non-empty cmd")
 
+    def _validate_session_block(sb: Any, scope: str) -> None:
+        if sb is None:
+            return
+        if not isinstance(sb, dict):
+            raise ValueError(f"{scope} must be a YAML mapping")
+        rt = str(sb.get("runtime", "auto")).lower()
+        if rt not in VALID_SESSION_RUNTIMES:
+            raise ValueError(f"{scope}.runtime invalid '{rt}'; expected one of {VALID_SESSION_RUNTIMES}")
+
+    _validate_session_block(cfg.get("session"), "session")
+    for w in windows:
+        _validate_session_block(w.get("session"), f"window '{w.get('tag')}'.session")
+
+
+def get_session_config(cfg: dict[str, Any], window_tag: str | None = None) -> dict[str, Any]:
+    """Resolve effective operational session/handoff settings (defaults -> global -> window)."""
+    out = dict(DEFAULT_SESSION_CFG)
+    if isinstance(cfg.get("session"), dict):
+        out.update(cfg["session"])
+    if window_tag:
+        w = get_window(cfg, window_tag)
+        if isinstance(w.get("session"), dict):
+            out.update(w["session"])
+    out["runtime"] = str(out.get("runtime", "auto")).lower()
+    return out
+
 
 def get_window(cfg: dict[str, Any], tag: str) -> dict[str, Any]:
     for w in cfg.get("windows", []):
@@ -161,6 +205,7 @@ def compute_ops_sha256(cfg: dict[str, Any], window_tag: str) -> str:
         "hardware": cfg.get("hardware", {}),
         "paths": cfg.get("paths", {}),
         "gates": cfg.get("gates", {}),
+        "session": get_session_config(cfg, window_tag),
         "worktree": w.get("worktree"),
         "base_ref": w.get("base_ref"),
         "state_file": w.get("state_file"),

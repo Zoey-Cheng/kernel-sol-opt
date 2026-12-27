@@ -34,9 +34,11 @@
 - Feed only objective facts: hardware metrics, `ncu`/`nsys` summary (`<=5` lines), exact `file:line`, and `dead_ends.jsonl`—never conclusions.
 - Rotate to a fresh Judge after 2 rounds or whenever live hardware results contradict a prior verdict.
 
-## Warm Context Handoff (Zero Idle GPU Waste)
+## Non-Disruptive Context Rotation & Auto-Handoff (Zero Idle GPU Waste)
 
-When context fills up before `Cleared N/N`:
-1. Ensure GPU keepalive or active benchmark is running (never leave reserved GPUs idle).
-2. Run `kso lease handoff --config kso.yaml --window <tag> --session <old_id> --reason "context_limit"`.
-3. In the fresh session, run `kso lease claim --config kso.yaml --window <tag> --session <new_id>` then `kso next`.
+Long-horizon GPU optimization sessions degrade after repeated compactions ("context anxiety" and loss of rejected-hypothesis memory). Rotate cleanly at round boundaries **without killing detached remote GPU runs**:
+
+1. **Track detached remote jobs**: When dispatching an async remote benchmark/profiler/keepalive, register it with `kso handoff job register --config kso.yaml --window <tag> --session <id> --job-id <jid> --kind bench|ncu|nsys|gate|keepalive --code-ref <ref> --result-path <path> --poll-cmd "<readonly_poll>"`.
+2. **Check context health after every round**: Run `kso handoff status --config kso.yaml --window <tag>` (`EXIT=0` OK, `10` WARN, `11` MUST_ROTATE, `12` cooldown/cap). Optional `context_guard.py` hook (`kso install --with-hooks`) monitors `PreInvocation`/`PreCompact` non-intrusively.
+3. **Fence & rotate safely**: When `MUST_ROTATE` triggers and `campaign_status != COMPLETED`, run `kso handoff execute --config kso.yaml --window <tag> --session <old_id> --allow-dirty` (or `--wip-commit`). This atomically fences the old lease (expired TTL never auto-unfences), snapshots dirty worktree diff into `runs_dir`, generates a concise `<=80`-line handoff doc + `<=25`-line boot prompt, and spawns the successor with explicit `session.model` (or prints the manual prompt).
+4. **Successor boot & harvest**: The fresh session runs `kso lease claim --handoff-token <tok>` (bumping `generation`) and `kso next`, polls any listed detached `inflight_jobs` first, marks them via `kso handoff job complete`, and continues S2/S3 seamlessly. Old session exits cleanly (`stop_guard.py` permits exit once fenced).

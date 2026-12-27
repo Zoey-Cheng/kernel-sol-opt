@@ -52,14 +52,29 @@ def install_skills(
 
     hook_info: dict[str, Any] | None = None
     if with_hooks:
-        hook_dst = (roots[0].parent / "kso_hooks" / "stop_guard.py").resolve()
-        hook_src = resources.files("kernel_sol_opt").joinpath("hooks").joinpath("stop_guard.py")
-        hook_dst.parent.mkdir(parents=True, exist_ok=True)
-        hook_dst.write_bytes(hook_src.read_bytes())
-        hook_dst.chmod(0o755)
+        hooks_dir = (roots[0].parent / "kso_hooks").resolve()
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        stop_dst = hooks_dir / "stop_guard.py"
+        ctx_dst = hooks_dir / "context_guard.py"
+        for name, dst in (("stop_guard.py", stop_dst), ("context_guard.py", ctx_dst)):
+            src = resources.files("kernel_sol_opt").joinpath("hooks").joinpath(name)
+            dst.write_bytes(src.read_bytes())
+            dst.chmod(0o755)
         hook_info = {
-            "stop_guard_path": str(hook_dst),
-            "claude_code_snippet": {"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": f"python3 {hook_dst}"}]}]}},
-            "antigravity_snippet": {"hooks": {"PostAgentTurn": [{"command": f"python3 {hook_dst}"}]}},
+            "stop_guard_path": str(stop_dst),
+            "context_guard_path": str(ctx_dst),
+            "claude_code_snippet": {
+                "hooks": {
+                    "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": f"python3 {stop_dst}"}]}],
+                    "PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": f"python3 {ctx_dst}"}]}],
+                    "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": f"python3 {ctx_dst}"}]}],
+                }
+            },
+            "antigravity_snippet": {
+                "hooks": {
+                    "PreInvocation": [{"command": f"python3 {ctx_dst}"}],
+                    "PostAgentTurn": [{"command": f"python3 {stop_dst}"}],
+                }
+            },
         }
     return {"installed": installed_paths, "hooks": hook_info}

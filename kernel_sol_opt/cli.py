@@ -1,4 +1,4 @@
-"""Unified `kso` CLI (11 crisp subcommands replacing 5 tools + 18 state subcommands [R2-S1])."""
+"""Unified `kso` CLI (12 crisp subcommands including context health & fenced auto-handoff)."""
 from __future__ import annotations
 
 import argparse
@@ -17,6 +17,13 @@ from kernel_sol_opt.config import (
     resolve_cfg_path,
 )
 from kernel_sol_opt.gate import run_declared_gate
+from kernel_sol_opt.handover import (
+    execute_handoff,
+    inspect_session_health,
+    manage_inflight_job,
+    prepare_handoff,
+    rollback_handoff,
+)
 from kernel_sol_opt.installer import install_skills
 from kernel_sol_opt.judge import judge_round
 from kernel_sol_opt.report import render_live_board
@@ -55,14 +62,31 @@ def _cmd_init(args: argparse.Namespace) -> int:
         _jprint({"created": str(out.resolve())})
         return 0
     cfg = load_kso_config(args.config)
-    st = init_window_state(cfg, args.window, args.session, max_active=args.max_active, ttl_sec=args.ttl_sec, force=args.force)
+    st = init_window_state(
+        cfg,
+        args.window,
+        args.session,
+        max_active=args.max_active,
+        ttl_sec=args.ttl_sec,
+        force=args.force,
+        runtime_session_id=args.runtime_session_id,
+    )
     _jprint({"window_tag": st["window_tag"], "state_file": str(state_path_for_window(cfg, args.window)), "contract_sha256": st["contract_sha256"], "summary": st["summary"]})
     return 0
 
 
 def _cmd_lease(args: argparse.Namespace) -> int:
     cfg = load_kso_config(args.config)
-    res = lease_action(cfg, args.window, args.action, args.session, ttl_sec=args.ttl_sec, reason=args.reason or "")
+    res = lease_action(
+        cfg,
+        args.window,
+        args.action,
+        args.session,
+        ttl_sec=args.ttl_sec,
+        reason=args.reason or "",
+        handoff_token=args.handoff_token,
+        runtime_session_id=args.runtime_session_id,
+    )
     _jprint(res)
     return 0
 
@@ -178,6 +202,77 @@ def _cmd_check_stop(args: argparse.Namespace) -> int:
     return int(res["exit_code"])
 
 
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    cfg = load_kso_config(args.config)
+    act = args.handoff_cmd
+    if act == "status":
+        res = inspect_session_health(
+            cfg,
+            args.window,
+            transcript_path=args.transcript,
+            runtime_session_id=args.runtime_session_id,
+        )
+        _jprint(res)
+        return int(res["exit_code"])
+    if act == "job":
+        res = manage_inflight_job(
+            cfg=cfg,
+            window_tag=args.window,
+            action=args.job_action,
+            session_id=args.session,
+            job_id=args.job_id,
+            target_key=args.target_key,
+            gpu=args.gpu,
+            kind=args.kind,
+            host=args.host or "",
+            handle=args.handle or "",
+            code_ref=args.code_ref or "",
+            hypothesis_id=args.hypothesis_id or "",
+            poll_cmd=args.poll_cmd or "",
+            collect_cmd=args.collect_cmd or "",
+            result_path=args.result_path or "",
+            timeout_sec=args.timeout_sec,
+            status=args.status or "running",
+            note=args.note or "",
+        )
+        _jprint(res)
+        return 0
+    if act == "prepare":
+        res = prepare_handoff(
+            cfg=cfg,
+            window_tag=args.window,
+            session_id=args.session,
+            reason=args.reason or "context_rotation",
+            allow_dirty=args.allow_dirty,
+            wip_commit=args.wip_commit,
+            force=args.force,
+            transcript_path=args.transcript,
+        )
+        _jprint(res)
+        return 0
+    if act == "execute":
+        spawn_flag = True if args.spawn else (False if args.no_spawn else None)
+        res = execute_handoff(
+            cfg=cfg,
+            window_tag=args.window,
+            session_id=args.session,
+            reason=args.reason or "context_rotation",
+            allow_dirty=args.allow_dirty,
+            wip_commit=args.wip_commit,
+            force=args.force,
+            spawn=spawn_flag,
+            runtime_override=args.runtime,
+            model_override=args.model,
+        )
+        _jprint(res)
+        return 0
+    if act == "rollback":
+        res = rollback_handoff(cfg, args.window, args.session, reason=args.reason or "manual_rollback")
+        _jprint(res)
+        return 0
+    raise KsoStateError(f"Unknown handoff subcommand: {act}")
+
+
 def _cmd_sol(args: argparse.Namespace) -> int:
     spec = yaml.safe_load(Path(args.spec).read_text(encoding="utf-8"))
     gpu_specs = load_gpu_specs(specs_path=args.gpu_specs, overlay_path=args.specs_overlay)
@@ -205,6 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--session", default=None)
     sp.add_argument("--max-active", type=int, default=2)
     sp.add_argument("--ttl-sec", type=int, default=3600)
+    sp.add_argument("--runtime-session-id", default=None)
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=_cmd_init)
 
@@ -215,6 +311,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--session", required=True)
     sp.add_argument("--ttl-sec", type=int, default=3600)
     sp.add_argument("--reason", default="")
+    sp.add_argument("--handoff-token", default=None)
+    sp.add_argument("--runtime-session-id", default=None)
     sp.set_defaults(func=_cmd_lease)
 
     sp = sub.add_parser("next", help="Resume, show status, and promote active targets")
@@ -273,6 +371,69 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--config", required=True)
     sp.add_argument("--window", required=True)
     sp.set_defaults(func=_cmd_check_stop)
+
+    sp = sub.add_parser("handoff", help="Context health check, detached GPU job tracking, and fenced auto-handover")
+    hsub = sp.add_subparsers(dest="handoff_cmd", required=True)
+
+    hs = hsub.add_parser("status", help="Inspect session context health & rotation readiness (EXIT 0/10/11/12)")
+    hs.add_argument("--config", required=True)
+    hs.add_argument("--window", required=True)
+    hs.add_argument("--transcript", default=None)
+    hs.add_argument("--runtime-session-id", default=None)
+    hs.set_defaults(func=_cmd_handoff)
+
+    hj = hsub.add_parser("job", help="Register/update/complete/list detached remote GPU jobs")
+    hj.add_argument("job_action", choices=["register", "update", "complete", "list"])
+    hj.add_argument("--config", required=True)
+    hj.add_argument("--window", required=True)
+    hj.add_argument("--session", default=None)
+    hj.add_argument("--job-id", default=None)
+    hj.add_argument("--target-key", default=None)
+    hj.add_argument("--gpu", default=None)
+    hj.add_argument("--kind", default="bench", choices=["bench", "ncu", "nsys", "gate", "keepalive"])
+    hj.add_argument("--host", default="")
+    hj.add_argument("--handle", default="")
+    hj.add_argument("--code-ref", default="")
+    hj.add_argument("--hypothesis-id", default="")
+    hj.add_argument("--poll-cmd", default="")
+    hj.add_argument("--collect-cmd", default="")
+    hj.add_argument("--result-path", default="")
+    hj.add_argument("--timeout-sec", type=int, default=3600)
+    hj.add_argument("--status", default="running")
+    hj.add_argument("--note", default="")
+    hj.set_defaults(func=_cmd_handoff)
+
+    hp = hsub.add_parser("prepare", help="Fence lease, snapshot dirty diff if allowed, and emit handoff pack")
+    hp.add_argument("--config", required=True)
+    hp.add_argument("--window", required=True)
+    hp.add_argument("--session", required=True)
+    hp.add_argument("--reason", default="context_rotation")
+    hp.add_argument("--allow-dirty", action="store_true")
+    hp.add_argument("--wip-commit", action="store_true")
+    hp.add_argument("--force", action="store_true")
+    hp.add_argument("--transcript", default=None)
+    hp.set_defaults(func=_cmd_handoff)
+
+    he = hsub.add_parser("execute", help="Prepare fenced handoff and optionally spawn successor session")
+    he.add_argument("--config", required=True)
+    he.add_argument("--window", required=True)
+    he.add_argument("--session", required=True)
+    he.add_argument("--reason", default="context_rotation")
+    he.add_argument("--allow-dirty", action="store_true")
+    he.add_argument("--wip-commit", action="store_true")
+    he.add_argument("--force", action="store_true")
+    he.add_argument("--spawn", action="store_true")
+    he.add_argument("--no-spawn", action="store_true")
+    he.add_argument("--runtime", default=None, choices=["auto", "antigravity", "claude", "cmd", "manual"])
+    he.add_argument("--model", default=None)
+    he.set_defaults(func=_cmd_handoff)
+
+    hr = hsub.add_parser("rollback", help="Explicitly un-fence a prepared handoff (fenced holder only)")
+    hr.add_argument("--config", required=True)
+    hr.add_argument("--window", required=True)
+    hr.add_argument("--session", required=True)
+    hr.add_argument("--reason", default="manual_rollback")
+    hr.set_defaults(func=_cmd_handoff)
 
     sp = sub.add_parser("sol", help="Compute theoretical & practical SOL bounds for an operator YAML spec")
     sp.add_argument("--spec", required=True)
