@@ -400,3 +400,49 @@ def test_live_speedup_never_false_stalled_by_prior_dead_ends_and_skipped_diag(tm
     assert s7["exit_code"] == 2
     assert it7["distinct_hypotheses"] == []
     assert any(x["hypothesis_id"] == "h_bad_tool" for x in it7.get("dead_ends_skipped", []))
+
+
+def test_small_m_multi_launch_and_explicit_floor(tmp_path: Path) -> None:
+    prof = _mk_prof(tmp_path, "ncu_sm.rep")
+    wcfg = {
+        "tag": "w2d_sm",
+        "gpus": ["b200"],
+        "e2e_gain_floor_pct": 0.3,
+        "targets": [
+            {
+                "id": "narrow_lin",
+                "name": "Narrow TP Linear Suite",
+                "category": "single_2d",
+                "precision": "fp8",
+                "track": "forward_0ulp",
+                "gpus": ["b200"],
+                "small_m_latency": True,
+                "priority": "P0",
+                "e2e_share": 0.16,
+            }
+        ],
+    }
+    # 153-shape aggregate latency with explicit small_m_floor_us -> DONE_SOL when within 1.15x floor & beats SOTA
+    r1 = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "narrow_lin",
+                "num_launches": 153,
+                "small_m_floor_us": 2200.0,
+                "flops": 2.0e12,
+                "bytes_fused": 4.0e9,
+                "lat_base_us": 2600.0,
+                "lat_cur_us": 2411.0,
+                "ratio_vs_oss_sota": 0.94,
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p1 = tmp_path / "r1_sm.json"
+    p1.write_text(json.dumps(r1), encoding="utf-8")
+    s1 = judge_round(r1, p1, wcfg, tmp_path / "out_sm", strict=True)
+    assert s1["exit_code"] == 0
+    assert s1["items"][0]["status"] == "DONE_SOL"
+    assert "2200.0 us" in s1["items"][0]["reason"]

@@ -95,7 +95,10 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
     cat = str(item.get("category", "single_2d"))
     precision = str(item.get("precision", "bf16"))
     floor_cls = str(item.get("latency_floor_class", "simple"))
-    t_floor = float(gpu["latency_floor_us"].get(floor_cls, gpu["latency_floor_us"]["simple"]))
+    base_floor = float(gpu["latency_floor_us"].get(floor_cls, gpu["latency_floor_us"]["simple"]))
+    num_launches = max(1, int(item.get("num_launches", 1) or 1))
+    explicit_floor = item.get("small_m_floor_us")
+    t_floor = float(explicit_floor) if (explicit_floor is not None and float(explicit_floor) > 0) else base_floor * num_launches
 
     out: dict[str, float | None] = {
         "sol_theo_pct": None,

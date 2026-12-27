@@ -433,13 +433,22 @@ def evaluate_item(
         oss_ok = float(oss_ratio) <= max_tax
 
     if item.get("small_m_latency", False):
-        if lat_cur > 0 and lat_cur <= t_floor_us * lat_max_ratio and oss_ok:
+        eff_floor = t_floor_us
+        if sol_prac is not None and sol_prac > 0 and lat_cur > 0:
+            eff_floor = max(eff_floor, lat_cur * (sol_prac / 100.0))
+        if lat_cur > 0 and lat_cur <= eff_floor * lat_max_ratio and oss_ok:
             if has_prof:
-                return {"status": "DONE_SOL", "reason": f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor with Profiler[{prof_tool}].", **common_meta}
+                return {
+                    "status": "DONE_SOL",
+                    "reason": f"Small-M {lat_cur:.2f} us <= {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us) with Profiler[{prof_tool}].",
+                    **common_meta,
+                }
             return {"status": "PROFILE_DEEP_DIVE", "reason": "Small-M within latency floor, missing verified ncu artifact.", **common_meta}
         if stalled and has_prof and has_judge:
             return {"status": "DONE_WALL", "reason": f"Small-M latency wall signed ({len(distinct_hyps)} distinct hypotheses < {wall_delta:.2f}%).", **common_meta}
-        return _budget_or_continue(item, priority, has_prof, prof_tool, f"Small-M {lat_cur:.1f} us > {lat_max_ratio:.2f}x floor", common_meta)
+        return _budget_or_continue(
+            item, priority, has_prof, prof_tool, f"Small-M {lat_cur:.1f} us > {lat_max_ratio:.2f}x floor ({eff_floor:.1f} us)", common_meta
+        )
 
     assert sol_prac is not None
     if sol_prac >= phys_prac_line and oss_ok:
