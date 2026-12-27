@@ -162,6 +162,7 @@ def compute_ops_sha256(cfg: dict[str, Any], window_tag: str) -> str:
         "paths": cfg.get("paths", {}),
         "gates": cfg.get("gates", {}),
         "worktree": w.get("worktree"),
+        "base_ref": w.get("base_ref"),
         "state_file": w.get("state_file"),
     }
     return _canonical_sha256(ops)

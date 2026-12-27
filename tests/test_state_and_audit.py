@@ -99,6 +99,35 @@ def test_audit_enforces_forbidden_env_and_synthetic_f1(tmp_path: Path) -> None:
     assert {"forbidden_file", "forbidden_env_prefix", "synthetic_data_marker"}.issubset(rules)
 
 
+def test_audit_per_window_base_ref_isolates_ancestor_commits(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    subprocess.run(["git", "checkout", "-b", "feat/arch"], cwd=tmp_path, check=True, capture_output=True)
+    # Ancestor commit on a feature branch touches forbidden file src/comm/ep.py
+    (tmp_path / "src" / "comm" / "ep.py").write_text("def ep(x): return x + 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "ancestor arch bringup"], cwd=tmp_path, check=True, capture_output=True)
+    ancestor_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Global project.base_ref=main flags ancestor commit; per-window base_ref=ancestor_head stays clean!
+    cfg_path = _write_cfg(tmp_path)
+    cfg_global = load_kso_config(cfg_path)
+    assert audit_window(cfg_global, "w2d")["passed"] is False
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["windows"][0]["base_ref"] = ancestor_head
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    cfg_scoped = load_kso_config(cfg_path)
+    assert audit_window(cfg_scoped, "w2d")["passed"] is True
+
+    # New uncommitted edit to owned file stays clean, while new edit to forbidden file still fails
+    (tmp_path / "src" / "kernels" / "norm.py").write_text("def norm(x): return x * 2\n", encoding="utf-8")
+    assert audit_window(cfg_scoped, "w2d")["passed"] is True
+    (tmp_path / "src" / "comm" / "ep.py").write_text("def ep(x): return x + 2\n", encoding="utf-8")
+    assert audit_window(cfg_scoped, "w2d")["passed"] is False
+
+
 def test_partitioned_hash_and_lease_security_f3_r2_s1(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
     cfg_path = _write_cfg(tmp_path)

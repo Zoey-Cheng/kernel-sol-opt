@@ -62,7 +62,7 @@ def _git_changed_files(wt: Path, base_ref: str) -> tuple[list[str], str]:
 def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_override: Path | str | None = None) -> dict[str, Any]:
     """Audit one or all windows in kso.yaml; returns violations list and non-zero exit if any fail."""
     proj = cfg.get("project", {})
-    base_ref = str(proj.get("base_ref") or "main")
+    default_base_ref = str(proj.get("base_ref") or "main")
     src_paths = [str(x) for x in proj.get("source_paths") or ["src/"]]
     forbid_envs = [str(x) for x in proj.get("forbid_env_prefixes") or []]
     windows = [get_window(cfg, window_tag)] if window_tag else list(cfg.get("windows", []))
@@ -72,11 +72,13 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
 
     for w in windows:
         tag = str(w["tag"])
+        base_ref = str(w.get("base_ref") or default_base_ref)
         wt = Path(worktree_override).resolve() if worktree_override else resolve_cfg_path(cfg, w.get("worktree"))
         if wt is None or not wt.exists():
             wt = Path(cfg.get("_base_dir", ".")).resolve()
 
         changed, head = _git_changed_files(wt, base_ref)
+        is_git = head != "NO_GIT"
         owned = [str(x) for x in w.get("owned_files") or []]
         forbidden = [str(x) for x in w.get("forbidden_files") or []]
         w_violations: list[dict[str, str]] = []
@@ -89,7 +91,7 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
                 if any(path_matches_rule(cf, sp) for sp in src_paths):
                     w_violations.append({"window": tag, "rule": "out_of_owned_scope", "file": cf, "detail": "Modified source outside owned_files"})
 
-        # Scan changed source files (or all files under source_paths if no git changes) for red lines
+        # Scan changed source files (or all files under source_paths only when not a git checkout)
         cfg_file = Path(str(cfg.get("_config_path", ""))).resolve() if cfg.get("_config_path") else None
         runs_dir = resolve_cfg_path(cfg, cfg.get("paths", {}).get("runs_dir", "./kso_runs"))
         scan_files: list[Path] = []
@@ -102,7 +104,7 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
                     continue
                 if p.is_file() and p.suffix in (".py", ".cu", ".cuh", ".cpp", ".h", ".sh", ".yaml", ".yml"):
                     scan_files.append(p)
-        else:
+        elif not is_git:
             for sp in src_paths:
                 root = wt / sp
                 if root.is_file():
