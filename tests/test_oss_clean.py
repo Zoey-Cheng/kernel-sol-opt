@@ -33,7 +33,7 @@ MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
 
 def _iter_repo_text_files() -> list[Path]:
-    out = [ROOT / "README.md", ROOT / "pyproject.toml"]
+    out = [ROOT / "README.md", ROOT / "README_zh.md", ROOT / "pyproject.toml"]
     for p in sorted((ROOT / "kernel_sol_opt").rglob("*")):
         if p.is_file() and p.suffix in (".py", ".md", ".yaml", ".yml", ".json"):
             out.append(p)
@@ -49,10 +49,12 @@ def test_zero_internal_leaks_and_zero_cjk_repo_wide() -> None:
         for pat in FORBIDDEN_INTERNAL_TERMS:
             if re.search(pat, text, flags=re.IGNORECASE):
                 leaks.append(f"{rel}: matched {pat}")
-        if CJK_RE.search(text):
+        # Allow Chinese inside README_zh.md and the 4-char language link inside README.md
+        check_text = text.replace("[简体中文](README_zh.md)", "") if fp.name == "README.md" else text
+        if fp.name != "README_zh.md" and CJK_RE.search(check_text):
             cjk_hits.append(str(rel))
     assert not leaks, f"Internal term leaks: {leaks}"
-    assert not cjk_hits, f"CJK text found in OSS files: {cjk_hits}"
+    assert not cjk_hits, f"CJK text found in English OSS files: {cjk_hits}"
 
 
 def test_single_source_specs_and_version_sync() -> None:

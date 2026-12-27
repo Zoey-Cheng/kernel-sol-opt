@@ -1,5 +1,7 @@
 # kernel-sol-opt
 
+**English** | [简体中文](README_zh.md)
+
 > **Hardware-grounded 2D+3D Speed-of-Light (SOL) Roofline optimization, live visual boards, and fail-closed verification harness for GPU kernels (Blackwell B200/GB300 & Hopper H100/H20).**
 
 `kernel-sol-opt` is a standalone, zero-intrusion optimization harness and skill pack for any external GPU kernel repository. It mounts onto your repo through a single config file (`kso.yaml`) and drives iterative, profiler-grounded optimization via one unified CLI (`kso`).

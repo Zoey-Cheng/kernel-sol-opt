@@ -1,4 +1,4 @@
-tui---
+---
 name: kso-optimize
 description: End-to-end 2D+3D GPU kernel optimization campaign orchestrator and fail-closed Roofline loop backed by the `kso` CLI (`kernel-sol-opt`). Use when sweeping an architecture, model, or TP/EP parallel config, running iterative profiler-driven 2D/3D kernel optimization against calibrated hardware Speed-of-Light (SOL) ceilings, or executing post-merge coupling recheck and L0-L4 release gates.
 ---
