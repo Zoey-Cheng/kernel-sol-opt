@@ -166,26 +166,37 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
     w = get_window(cfg, window_tag)
     normalized_targets = []
     for t in w.get("targets", []):
-        normalized_targets.append(
-            {
-                "id": str(t["id"]),
-                "name": str(t.get("name") or t["id"]),
-                "category": str(t.get("category", "single_2d")),
-                "op_subtype": str(t.get("op_subtype", "")),
-                "precision": str(t.get("precision", "bf16")),
-                "track": str(t.get("track", "forward_0ulp")),
-                "gpus": sorted(str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])),
-                "priority": str(t.get("priority", "P1")).upper(),
-                "e2e_share": round(float(t.get("e2e_share", 0.1)), 6),
-                "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)),
-                "comm_mode": str(t.get("comm_mode", "ce_sharp")).lower(),
-                "small_m_latency": bool(t.get("small_m_latency", False)),
-                "needs_r0_bringup": bool(t.get("needs_r0_bringup", False)),
-                "depends_files": sorted(str(f) for f in t.get("depends_files", [])),
-            }
-        )
+        entry = {
+            "id": str(t["id"]),
+            "name": str(t.get("name") or t["id"]),
+            "category": str(t.get("category", "single_2d")),
+            "op_subtype": str(t.get("op_subtype", "")),
+            "precision": str(t.get("precision", "bf16")),
+            "track": str(t.get("track", "forward_0ulp")),
+            "gpus": sorted(str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])),
+            "priority": str(t.get("priority", "P1")).upper(),
+            "e2e_share": round(float(t.get("e2e_share", 0.1)), 6),
+            "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)),
+            "comm_mode": str(t.get("comm_mode", "ce_sharp")).lower(),
+            "small_m_latency": bool(t.get("small_m_latency", False)),
+            "needs_r0_bringup": bool(t.get("needs_r0_bringup", False)),
+            "depends_files": sorted(str(f) for f in t.get("depends_files", [])),
+        }
+        # Sparse hashing for newer optional contract fields (preserves exact hash on legacy configs)
+        for opt_k in ("layer", "base_class"):
+            if t.get(opt_k) is not None:
+                entry[opt_k] = str(t[opt_k]).lower()
+        for opt_b in (
+            "require_unfused_accounting",
+            "sota_required",
+            "sota_require_provenance",
+            "require_benchmark_receipt",
+        ):
+            if opt_b in t:
+                entry[opt_b] = bool(t[opt_b])
+        normalized_targets.append(entry)
     normalized_targets.sort(key=lambda x: x["id"])
-    contract = {
+    contract: dict[str, Any] = {
         "schema_version": 3,
         "window_tag": window_tag,
         "e2e_gain_floor_pct": round(float(w.get("e2e_gain_floor_pct", 0.3)), 6),
@@ -194,6 +205,12 @@ def compute_contract_sha256(cfg: dict[str, Any], window_tag: str) -> str:
         "required_s3_gates": required_s3_gates(cfg, window_tag),
         "targets": normalized_targets,
     }
+    for opt_wb in ("require_unfused_accounting", "sota_require_provenance", "require_benchmark_receipt"):
+        if opt_wb in w:
+            contract[opt_wb] = bool(w[opt_wb])
+    dep_wins = sorted(str(x) for x in (w.get("depends_windows") or []) if str(x))
+    if dep_wins:
+        contract["depends_windows"] = dep_wins
     return _canonical_sha256(contract)
 
 
@@ -243,6 +260,8 @@ windows:
     state_file: "./kso_runs/state_2d.json"
     gpus: ["h100_sxm"]
     e2e_gain_floor_pct: 0.3
+    require_unfused_accounting: true
+    sota_require_provenance: true
     owned_files: ["src/kernels/"]
     forbidden_files: ["src/comm/"]
     targets:
@@ -265,6 +284,7 @@ windows:
     state_file: "./kso_runs/state_3d.json"
     gpus: ["h100_sxm"]
     e2e_gain_floor_pct: 0.3
+    depends_windows: ["gpu_2d"]
     owned_files: ["src/comm/"]
     forbidden_files: ["src/kernels/"]
     targets:

@@ -320,23 +320,26 @@ def init_window_state(
             tid = str(t["id"])
             gpus = [str(g).lower() for g in (t.get("gpus") or w.get("gpus") or [])]
             needs_r0 = bool(t.get("needs_r0_bringup", False))
+            base_cls = str(t.get("base_class", "")).lower()
             for g in gpus:
                 key = f"{tid}::{g}"
-                if needs_r0:
+                if base_cls == "small_ref":
+                    init_status = "LOCKED"
+                elif needs_r0:
                     init_status = "R0_PENDING"
                 elif active_count < max_active:
                     init_status = "ACTIVE"
                     active_count += 1
                 else:
                     init_status = "QUEUED"
-                matrix[key] = {
+                rec_init: dict[str, Any] = {
                     "target_id": tid,
                     "name": str(t.get("name") or tid),
                     "gpu": g,
                     "category": str(t.get("category", "single_2d")),
                     "priority": str(t.get("priority", "P1")).upper(),
                     "status": init_status,
-                    "judge_status": None,
+                    "judge_status": "DONE_SOL" if base_cls == "small_ref" else None,
                     "floor_revision": 1,
                     "budget_accept_rounds": int(t.get("budget_accept_rounds", 6)),
                     "budget_used_rounds": 0,
@@ -349,6 +352,11 @@ def init_window_state(
                     "depends_files": list(t.get("depends_files", [])),
                     "trajectory": [],
                 }
+                if t.get("layer") is not None:
+                    rec_init["layer"] = str(t["layer"]).lower()
+                if base_cls:
+                    rec_init["base_class"] = base_cls
+                matrix[key] = rec_init
 
         now = _now_ts()
         rt_sid = detect_runtime_session_id(runtime_session_id)
@@ -428,17 +436,34 @@ def select_next(cfg: dict[str, Any], window_tag: str, session_id: str | None = N
             _require_lease(state, session_id, auto_renew=True)
 
         matrix = state["target_matrix"]
-        # Promote REOPEN / QUEUED up to max_active when caller owns the lease
-        active_keys = [k for k, r in matrix.items() if r["status"] in ("ACTIVE", "REOPEN")]
+        # Promote REOPEN / QUEUED up to max_active when caller owns the lease (GPU-balanced, never promote small_ref)
+        active_keys = [
+            k for k, r in matrix.items()
+            if r["status"] in ("ACTIVE", "REOPEN") and str(r.get("base_class", "")).lower() != "small_ref"
+        ]
         if session_id and len(active_keys) < max_active:
             prio_rank = {"P0": 0, "P1": 1, "P2": 2}
-            queued = sorted(
-                (k for k, r in matrix.items() if r["status"] == "QUEUED"),
-                key=lambda k: (prio_rank.get(matrix[k]["priority"], 9), k),
-            )
-            for k in queued[: max_active - len(active_keys)]:
-                matrix[k]["status"] = "ACTIVE"
-                active_keys.append(k)
+            gpu_active_counts: dict[str, int] = {}
+            for k in active_keys:
+                g = str(matrix[k].get("gpu", "")).lower()
+                gpu_active_counts[g] = gpu_active_counts.get(g, 0) + 1
+            queued = [
+                k for k, r in matrix.items()
+                if r["status"] == "QUEUED" and str(r.get("base_class", "")).lower() != "small_ref"
+            ]
+            while queued and len(active_keys) < max_active:
+                queued.sort(
+                    key=lambda k: (
+                        prio_rank.get(matrix[k]["priority"], 9),
+                        gpu_active_counts.get(str(matrix[k].get("gpu", "")).lower(), 0),
+                        k,
+                    )
+                )
+                pick = queued.pop(0)
+                matrix[pick]["status"] = "ACTIVE"
+                active_keys.append(pick)
+                g = str(matrix[pick].get("gpu", "")).lower()
+                gpu_active_counts[g] = gpu_active_counts.get(g, 0) + 1
 
         pending_jobs, active_keepalives = _classify_inflight_jobs(state)
         recompute_summary(state, wt)
@@ -570,6 +595,10 @@ def _sync_round_to_state_unlocked(
             rec["unfused_sol_pct"] = it["unfused_sol_pct"]
         if it.get("fusion_gap_pct") is not None:
             rec["fusion_gap_pct"] = it["fusion_gap_pct"]
+        if it.get("bottleneck_engine") is not None:
+            rec["bottleneck_engine"] = it["bottleneck_engine"]
+        if it.get("dram_traffic_ratio") is not None:
+            rec["dram_traffic_ratio"] = it["dram_traffic_ratio"]
         if it.get("fusion_audit_status") is not None:
             rec["fusion_audit_status"] = it["fusion_audit_status"]
 
@@ -582,7 +611,9 @@ def _sync_round_to_state_unlocked(
             if it.get("ratio_vs_practical_overlap") is not None:
                 rec["best_ratio"] = it["ratio_vs_practical_overlap"]
 
-        if jstat == "FLOOR_INVALIDATED":
+        if str(rec.get("base_class", "")).lower() == "small_ref":
+            rec["status"] = "LOCKED"
+        elif jstat == "FLOOR_INVALIDATED":
             # Per-item floor bump + isolate old hypotheses [R2-2]
             rec["archived_hypotheses"].append({"floor_revision": rec["floor_revision"], "hypotheses": list(rec["hypotheses_tried"])})
             rec["hypotheses_tried"] = []
@@ -896,18 +927,43 @@ def _override_action_unlocked(
 
 
 def check_stop(cfg: dict[str, Any], window_tag: str) -> dict[str, Any]:
-    """Fail-closed GPU release check: returns exit_code=0 ONLY when S2 cleared AND S3 gates valid [B1, B3]."""
+    """Fail-closed GPU release check: returns exit_code=0 ONLY when S2 cleared, S3 gates valid, and depends_windows cleared [B1, B3]."""
     sp = state_path_for_window(cfg, window_tag)
+    wcfg = get_window(cfg, window_tag)
+    dep_windows = [str(x) for x in (wcfg.get("depends_windows") or []) if str(x) != window_tag]
+    blocking_windows: list[dict[str, str]] = []
+    for dw in dep_windows:
+        try:
+            dsp = state_path_for_window(cfg, dw)
+            if not dsp.is_file():
+                blocking_windows.append({"window": dw, "reason": "dependency state file not initialized"})
+                continue
+            dst = load_state(dsp)
+            if not bool((dst.get("summary") or {}).get("s2_cleared", False)):
+                blocking_windows.append({"window": dw, "reason": f"dependency window '{dw}' s2_cleared is false"})
+        except Exception as exc:
+            blocking_windows.append({"window": dw, "reason": f"dependency check failed: {exc}"})
+
     with state_lock(sp):
         state = load_state(sp)
         _check_contract_integrity(state, cfg)
         wt = worktree_for_window(cfg, window_tag)
         recompute_summary(state, wt)
+        aborted = bool(state.get("aborted_by_human", False))
+        eff_blocking = [] if aborted else blocking_windows
+        if eff_blocking:
+            state["allow_gpu_release"] = False
+            if state.get("campaign_status") == "COMPLETED":
+                state["campaign_status"] = "ACTIVE"
         _atomic_write(sp, state)
         allowed = bool(state["allow_gpu_release"])
-        return {
+        out = {
             "exit_code": EXIT_OK if allowed else EXIT_CONTRACT_OR_GATE,
             "allow_gpu_release": allowed,
+            "blocking_windows": eff_blocking,
+        }
+        return {
+            **out,
             "stage": state["stage"],
             "campaign_status": state["campaign_status"],
             "summary": state["summary"],

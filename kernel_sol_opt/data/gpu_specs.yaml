@@ -20,7 +20,10 @@ gpus:
     fp8_tc_practical_tflops: 3500.0
     fp32_simt_tflops: 69.3
     fp32_simt_practical_tflops: 58.0
+    sfu_tops: 4.65
+    sfu_practical_tops: 3.60
     l2_mb: 126.0
+    small_m_knee_mb: 24.0
     nvlink_uni_gb_s: 900.0
     nvlink_practical_gb_s: 450.0
     ib_uni_gb_s: 50.0
@@ -43,7 +46,10 @@ gpus:
     fp8_tc_practical_tflops: 3900.0
     fp32_simt_tflops: 71.2
     fp32_simt_practical_tflops: 60.0
+    sfu_tops: 9.48
+    sfu_practical_tops: 7.80
     l2_mb: 126.0
+    small_m_knee_mb: 24.0
     nvlink_uni_gb_s: 900.0
     nvlink_practical_gb_s: 450.0
     ib_uni_gb_s: 50.0
@@ -66,7 +72,10 @@ gpus:
     fp8_tc_practical_tflops: 1777.6
     fp32_simt_tflops: 67.0
     fp32_simt_practical_tflops: 51.96
+    sfu_tops: 4.18
+    sfu_practical_tops: 3.20
     l2_mb: 52.4
+    small_m_knee_mb: 16.0
     nvlink_uni_gb_s: 450.0
     nvlink_practical_gb_s: 320.0
     ib_uni_gb_s: 50.0
@@ -89,7 +98,10 @@ gpus:
     fp8_tc_practical_tflops: 281.3
     fp32_simt_tflops: 39.5
     fp32_simt_practical_tflops: 30.3
+    sfu_tops: 2.47
+    sfu_practical_tops: 2.00
     l2_mb: 62.9
+    small_m_knee_mb: 16.0
     nvlink_uni_gb_s: 450.0
     nvlink_practical_gb_s: 300.0
     ib_uni_gb_s: 50.0
@@ -104,6 +116,10 @@ gpus:
 stopping_thresholds:
   physical_sol_practical_pct: 92.0
   small_m_latency_max_ratio: 1.15
+  small_m_knee_roof_us: 10.0
+  plus1_canary_max_ratio: 1.25
+  memory_saved_max_ratio: 1.015
+  memory_peak_max_ratio: 1.05
   floor_invalidated_2d_theo_pct: 100.5
   floor_invalidated_3d_ci_hi: 0.995
   regression_ci_hi: 0.99

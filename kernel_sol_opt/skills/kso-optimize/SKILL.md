@@ -9,10 +9,10 @@ Orchestrate multi-window GPU kernel optimization through one single-source confi
 
 ## Non-Negotiable Invariants
 
-1. **Confirm GPUs before reserving**: Scan model/arch/TP/EP configs first, list 2D vs 3D targets and required GPU counts, and get human approval on max GPUs and parallel vs serial order before allocating cluster holds.
+1. **Full op × shape × parallelism inventory & GPU confirmation**: Enumerate all model operator families across Prefill, Decode, Training Fwd/Bwd, and odd lengths together with supported TP/EP parallel variants (both 2D shape variants and 3D comm variants), split **Layer 1 Shared Base** (configurable bring-up toggle; always-fused small ops kept as 0-ULP reference only) vs **Layer 2 Model-Specific**, and get human approval on scope, max GPUs, and execution order before reserving cluster holds.
 2. **Real data only**: Every accuracy check and timing run must reference `project.real_data_manifest` (verified on disk via SHA-256). Never use or fall back to synthetic/random tensors.
 3. **Accuracy tracks & SOTA provenance**: `forward_0ulp` targets require bitwise `diff_bits == 0` (`<=1.05x` OSS SOTA tax max). `backward_tol` targets relax `0-ULP` and must match or beat OSS SOTA (`<=1.00x`). **Non-0-ULP industry SOTA libraries** (`DeepGEMM`, `cuDNN`, `cuBLAS`, `FlashMLA`, `FA3/FA4`, `FLA`, `QuACK`, `NCCL`) count as valid SOTA when benchmarked on the same fixture—record `oss_sota: {lib, lat_us, preserves_0ulp}` explicitly. **Never** use placeholders (`0.90`/`0.88`) or internal/old repo baselines as `ratio_vs_oss_sota`; omit (`null`) if no external library exists.
-4. **SOTA is a floor, never a stop line; SOLAR Fused (100%) vs pre-hoc Unfused SOL & Fusion+Overlap first**: Beating open-source SOTA never stops optimization. Keep the fixed chip **Fused SOL** as the 100% axis; compute pre-hoc analytical **`Unfused SOL`** (`t_unfused_us` / `sub_kernels` / `bytes_unfused` for 2D, `T_ideal / max(T_floor, T_local + T_comm)` for 3D) and `fusion_gap_pct` in S1—**never** label a post-hoc `DONE_WALL` stop point as Local SOL. Whenever `fusion_gap_pct >= 15%` or profiler traces show serial TMA/MMA/SFU/comm stalls, prioritize **Fusion (eliminate intermediate HBM) + Intra/Inter-kernel Overlap (compress serial sums into `max`)** FIRST instead of micro-tuning unfused kernels; `judge.py` enforces a fail-closed `fusion_audit` gate before `DONE_WALL` when achieved efficiency has not broken past `unfused_sol_pct + 3%`. Only `kso round` exit `0` (`Cleared N/N`) + valid `L0-L4` gates at the live clean `git_head` unlock `kso check-stop` (`EXIT=0`).
+4. **SOTA is a floor, never a stop line; 4-Engine Fused SOL (100%) vs pre-hoc Unfused SOL**: Beating open-source SOTA never stops optimization. Define fused kernel SOL via the 4-engine hardware max `max(T_launch, T_TC, T_SFU/SIMT, T_HBM_min)` (`100%`) and pre-hoc analytical **`Unfused SOL`** (`SOLAR`, arXiv:2606.26383)—**never** label a post-hoc `DONE_WALL` stop point as Local SOL. Apply the **Default-Fusible + 4 Hard Vetoes** legality rule, memory/zero-copy screen, and exact 4-engine ranking (`kso sol --spec`), enforce hard Peak/Saved memory (`<=1.05x`/`<=1.015x`), `+1` unaligned canary (`<=1.25x`), small-M knee guard, and optional `benchmark_receipt` gates in `judge.py`, and fail-closed `fusion_audit` before `DONE_WALL` when `fusion_gap_pct >= 15%`. Only `kso round` exit `0` (`Cleared N/N`) + valid `L0-L4` gates at the live clean `git_head` unlock `kso check-stop` (`EXIT=0`).
 5. **Isolated worktrees & lease**: Never edit the primary checkout directly; always pass `--session <id>` on mutating `kso` commands. Never push or open upstream PRs without explicit human approval.
 
 ## Stage Router (Load Only the Active Reference)
@@ -26,10 +26,11 @@ Orchestrate multi-window GPU kernel optimization through one single-source confi
 
 > Do **not** preload `merge_s3_release.md` while actively iterating in S0-S2.
 
-## Unified `kso` CLI Reference (12 Commands)
+## Unified `kso` CLI Reference (13 Commands)
 
 | Command | Purpose |
 |---|---|
+| `kso plan --repo . [--topology topology.yaml] [--trace trace.json] [--gpu b200] [--emit-kso-yaml kso.yaml]` | AST dependency scan + hub pruning + real trace fusion mining -> ordered 2D/3D/Fuse queue & `kso.yaml` |
 | `kso install --target claude\|antigravity\|agents\|all [--with-hooks]` | Install packaged skills and optional stop/context hooks |
 | `kso init --template [--out kso.yaml]` | Scaffold single-source `kso.yaml` v3 workspace contract |
 | `kso init --config kso.yaml --window <tag> --session <id>` | Lock `contract_sha256`, acquire lease, initialize `(target, gpu)` ledger |
@@ -37,7 +38,7 @@ Orchestrate multi-window GPU kernel optimization through one single-source confi
 | `kso round --config kso.yaml --window <tag> --session <id> --input rN.json [--render-png]` | Judge round (fail-closed), render SVG/HTML/PNG, sync state, refresh live board (`EXIT 0/2/3/4`) |
 | `kso gate --config kso.yaml --level L0_STATIC..L4_E2E [--window <tag> --session <id>]` | Verify `real_data_manifest` on disk, run declared command, record `git_head` |
 | `kso audit --config kso.yaml [--window <tag>]` | Enforce `owned_files`, `forbidden_files`, env prefixes, anti-synthetic rules |
-| `kso board --config kso.yaml` | Regenerate multi-window HTML board (`Cleared X/N`) |
+| `kso board --config kso.yaml [--plan plan.json] [--render-png]` | Regenerate multi-session 3-Tab Command Board (Windows + Candidate Matrix + 2D/3D Roofline) |
 | `kso override <r0-ready\|reopen\|reopen-affected\|block\|escalate\|abort> ...` | Audited state transitions (reopen invalidates stale S3 gates) |
 | `kso lease <acquire\|renew\|release\|handoff\|claim> ...` | Manage single-writer fenced lease (`--handoff-token` for claim) |
 | `kso handoff <status\|job\|prepare\|execute\|rollback> ...` | Check context health (`EXIT 0/10/11/12`), track detached GPU jobs, fence & rotate sessions |

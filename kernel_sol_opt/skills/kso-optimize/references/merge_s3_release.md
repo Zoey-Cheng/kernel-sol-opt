@@ -11,9 +11,10 @@ Load this file ONLY after optimization windows reach `s2_cleared == true` (`Clea
 ## 2. Post-Merge 2D -> 3D Coupling Recheck
 
 Accelerating 2D kernels shortens `T_local`, which can expose previously hidden communication bubbles inside 3D overlap kernels:
-1. Run `kso override reopen-affected --config kso.yaml --window <3d_tag> --session <id> --changed-files <merged_2d_files>` (path-segment matched via `depends_files`).
+1. Run `kso override reopen-affected --config kso.yaml --window <3d_tag> --session <id> --changed-files <merged_2d_files> --apply` (path-segment matched via `depends_files`; omit `--apply` only for dry-run preview).
 2. Re-measure affected 3D overlap kernels and capture an `nsys` trace on the merged tree.
-3. If any 3D kernel regresses or drops out of `<=1.03x` / `<=1.05x`, explicitly reopen ONLY that target:
+3. For 3D windows with `depends_windows` declared in `kso.yaml`, `kso check-stop` automatically blocks GPU release until all listed prerequisite 2D windows reach `s2_cleared == true`.
+4. If any 3D kernel regresses or drops out of `<=1.03x` / `<=1.05x`, explicitly reopen ONLY that target:
    ```bash
    kso override reopen --config kso.yaml --window <3d_tag> --session <id> \
      --target <id> --reason "Post-merge 2D speedup exposed comm bubble (ratio 1.14x)"
@@ -32,6 +33,7 @@ kso gate --config kso.yaml --level L2_OP_3D --window <tag> --session <id>
 ```
 
 - `kso gate` verifies `project.real_data_manifest` SHA-256 on disk before running each command and records the live `git_head`.
+- Wire `L0_STATIC`..`L4_E2E` directly to the host repo's release ladder: CPU contract tests (`L0`), AST/dependency impact test selector + affected GPU unit tests (`L1`/`L2`), full parameter-bucket & odd-length (`+1` canary) kernel benchmarks, and engine/training/RL E2E suites (`L3`/`L4`).
 - Any subsequent code edit or commit makes prior S3 gate records stale (`kso check-stop` rejects stale `git_head` or dirty worktrees).
 
 ## 4. Fail-Closed GPU Release (`kso check-stop`)

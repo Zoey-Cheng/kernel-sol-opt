@@ -26,6 +26,43 @@ from kernel_sol_opt.config import resolve_cfg_path
 
 _SYNTHETIC_RE = re.compile(r"(synthetic|dummy|randn|random_tensor|fake_data|\bmock\b)", re.IGNORECASE)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+VALID_PROF_TOOLS = ("ncu", "nsys", "nsight")
+
+
+def extract_profiler_evidence(item: dict[str, Any], strict: bool = True) -> tuple[bool, str, str, str | None]:
+    """Fail-closed validation of local ncu/nsys profiler artifacts (shared by judge & fusion_audit)."""
+    art = item.get("profiler_artifact")
+    if not isinstance(art, dict) and item.get("artifact_path"):
+        art = {
+            "tool": item.get("tool") or item.get("profiler_tool") or "",
+            "path": item.get("artifact_path"),
+            "sha256": item.get("artifact_sha256") or item.get("sha256") or "",
+            "summary": item.get("summary") or "",
+        }
+    if isinstance(art, dict):
+        tool = str(art.get("tool", "")).strip().lower()
+        path_s = str(art.get("path", "")).strip()
+        sha = str(art.get("sha256", "")).strip()
+        if any(k in tool for k in VALID_PROF_TOOLS) and "compute-sanitizer" not in tool:
+            p = Path(path_s) if path_s else None
+            if p and p.is_file():
+                real_sha = sha256_file(p)
+                if sha and real_sha.lower() != sha.lower():
+                    return False, tool, f"artifact sha256 mismatch for {path_s}", None
+                return True, tool, str(art.get("summary") or f"{tool} {p.name} sha={real_sha[:12]}"), real_sha
+            if not strict and _SHA256_RE.match(sha) and path_s:
+                return True, tool, str(art.get("summary") or f"{tool} {path_s} sha={sha[:12]}"), sha
+        return False, tool or "none", "invalid or missing profiler_artifact", None
+
+    if strict:
+        return False, "none", "fail-closed mode requires profiler_artifact pointing to an existing local file", None
+
+    tool = str(item.get("profiler_tool", "")).strip().lower()
+    ev = str(item.get("profiler_evidence") or "").strip()
+    if "compute-sanitizer" in tool or "compute-sanitizer" in ev.lower():
+        return False, "compute-sanitizer", "compute-sanitizer is not a performance profiler", None
+    ok = any(k in (tool + " " + ev.lower()) for k in VALID_PROF_TOOLS) and len(ev) >= 16
+    return ok, (tool or "ncu/nsys"), ev, None
 
 _T_CRIT_95 = {
     1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,

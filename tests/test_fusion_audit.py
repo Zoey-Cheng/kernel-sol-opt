@@ -488,3 +488,604 @@ def test_require_unfused_accounting_blocks_missing_unfused_wall(tmp_path: Path) 
     s1 = judge_round(r1, p1, wcfg, tmp_path / "out_req", dead_ends_path=de, strict=True)
     assert s1["items"][0]["status"] == "OPEN"
     assert s1["items"][0]["fusion_audit_status"] == "missing_unfused_accounting"
+
+
+def test_four_engine_fused_sol_sfu_simt_and_traffic_ratio() -> None:
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    gb300 = specs["gpus"]["gb300"]
+
+    # Fused VJP/Softmax where HBM is eliminated and SFU (exp/tanh) becomes the bottleneck on B200 (3.60 TOPS prac),
+    # while GB300 (7.80 TOPS prac, 2x SFU) shifts bottleneck back to HBM.
+    item = {
+        "category": "onchip_coupled",
+        "precision": "bf16",
+        "flops": 1.0e10,          # 5.4 us TC
+        "sfu_ops": 7.2e8,         # 200 us SFU on B200 prac (3.6 TOPS); 92.3 us on GB300 prac (7.8 TOPS)
+        "bytes_fused": 1.05e9,    # 150 us HBM on both (7.0 TB/s)
+        "dram_actual_bytes": 1.155e9,  # 1.10x traffic ratio
+        "lat_cur_us": 220.0,
+    }
+    r_b200 = compute_item_sol(item, b200)
+    r_gb300 = compute_item_sol(item, gb300)
+    assert r_b200["bottleneck_engine"] == "sfu"
+    assert r_b200["sol_practical_pct"] == pytest.approx((200.0 / 220.0) * 100.0, rel=1e-2)
+    assert r_b200["dram_traffic_ratio"] == pytest.approx(1.10, rel=1e-3)
+    assert r_gb300["bottleneck_engine"] == "hbm"
+    assert r_gb300["sol_practical_pct"] == pytest.approx((150.0 / 220.0) * 100.0, rel=1e-2)
+
+
+def test_sfu_fallback_ratio_and_boost_consistent_floor() -> None:
+    from kernel_sol_opt.sol import sfu_tops
+
+    specs = load_gpu_specs()
+    # 1. Fallback must be 1/16 (0.0625) of FP32 SIMT, not 0.25 (4x overestimate)
+    custom_gpu = {"fp32_simt_tflops": 64.0, "fp32_simt_practical_tflops": 48.0}
+    assert sfu_tops(custom_gpu, practical=False) == pytest.approx(4.0, rel=1e-6)
+    assert sfu_tops(custom_gpu, practical=True) == pytest.approx(3.0, rel=1e-6)
+
+    # 2. Boost-consistent H100 (4.18) and B200 (4.65) prevent false FLOOR_INVALIDATED on saturated SFU kernels
+    h100 = specs["gpus"]["h100_sxm"]
+    b200 = specs["gpus"]["b200"]
+    assert h100["sfu_tops"] == pytest.approx(4.18, rel=1e-3)
+    assert b200["sfu_tops"] == pytest.approx(4.65, rel=1e-3)
+    m_h100 = compute_item_sol(
+        {"category": "onchip_coupled", "precision": "bf16", "sfu_ops": 4.10e8, "bytes_fused": 1e6, "lat_cur_us": 100.0},
+        h100,
+    )
+    assert m_h100["sol_theo_pct"] < 100.5
+    m_b200 = compute_item_sol(
+        {"category": "onchip_coupled", "precision": "bf16", "sfu_ops": 4.55e8, "bytes_fused": 1e6, "lat_cur_us": 100.0},
+        b200,
+    )
+    assert m_b200["sol_theo_pct"] < 100.5
+
+
+def test_subkernels_and_comm3d_include_sfu_and_simt() -> None:
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+
+    # 1. sub_kernels SFU-bound chain (without SFU accounting, t_unfused_us would drop below t_sol_prac!)
+    m_sk = compute_item_sol(
+        {
+            "category": "onchip_coupled",
+            "precision": "bf16",
+            "sfu_ops": 3.6e8,      # 100 us fused SFU
+            "bytes_fused": 7.0e7,  # 10 us fused HBM
+            "sub_kernels": [
+                {"sfu_ops": 3.6e8, "bytes": 7.0e7},  # 100 us SFU
+                {"bytes": 7.0e8},                    # 100 us HBM -> total 200 us -> unfused 50%
+            ],
+            "lat_cur_us": 0.0,
+        },
+        b200,
+    )
+    assert m_sk["t_sol_prac_us"] == pytest.approx(100.0, rel=1e-3)
+    assert m_sk["t_unfused_us"] == pytest.approx(200.0, rel=1e-3)
+    assert m_sk["unfused_sol_pct"] == pytest.approx(50.0, rel=1e-3)
+    assert m_sk["delta_us"] == pytest.approx(100.0, rel=1e-3)
+
+    # 2. comm_3d local time includes sfu_ops and simt_flops
+    m_3d = compute_item_sol(
+        {
+            "category": "comm_3d",
+            "precision": "bf16",
+            "sfu_ops": 7.2e8,       # 200 us local SFU on B200 prac (3.6 TOPS)
+            "bytes_fused": 7.0e7,   # 10 us HBM
+            "comm_bytes": 9.0e7,    # 200 us NVLink prac (450 GB/s)
+            "lat_cur_us": 250.0,
+        },
+        b200,
+    )
+    assert m_3d["t_sol_prac_us"] == pytest.approx(200.0, rel=1e-2)
+    assert m_3d["t_unfused_us"] == pytest.approx(400.0, rel=1e-2)
+    assert m_3d["unfused_sol_pct"] == pytest.approx(50.0, rel=1e-2)
+    assert m_3d["ratio_vs_practical_overlap"] == pytest.approx(1.25, rel=1e-2)
+
+
+def test_shared_base_reuse_boundary_requires_target_id_and_basis_resets_on_sfu(tmp_path: Path) -> None:
+    prof = _mk_prof(tmp_path)
+    (tmp_path / "m.json").write_text("{}", encoding="utf-8")
+    cfg = {
+        "_config_path": str(tmp_path / "kso.yaml"),
+        "_base_dir": str(tmp_path),
+        "project": {"name": "demo", "source_paths": ["src/"], "real_data_manifest": str(tmp_path / "m.json")},
+        "paths": {"runs_dir": str(tmp_path / "runs")},
+        "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+        "windows": [
+            {
+                "tag": "w_sfu_reuse",
+                "worktree": str(tmp_path),
+                "state_file": str(tmp_path / "runs" / "state_w_sfu_reuse.json"),
+                "gpus": ["b200"],
+                "targets": [
+                    {
+                        "id": "softcap_vjp",
+                        "name": "Softcap VJP",
+                        "category": "onchip_coupled",
+                        "precision": "bf16",
+                        "track": "backward_tol",
+                        "gpus": ["b200"],
+                        "priority": "P0",
+                        "e2e_share": 0.25,
+                    },
+                    {
+                        "id": "aux_op",
+                        "name": "Aux Op",
+                        "category": "single_2d",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        "gpus": ["b200"],
+                        "priority": "P1",
+                        "e2e_share": 0.1,
+                    },
+                ],
+            }
+        ],
+    }
+    wcfg = cfg["windows"][0]
+    st = init_window_state(cfg, "w_sfu_reuse", "sess-1", max_active=2)
+    de = _mk_dead_ends(tmp_path, "softcap_vjp", "b200", prof)
+
+    # Round 1 without sfu_ops -> HBM-bound
+    r1 = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "softcap_vjp",
+                "flops": 1.0e9,
+                "bytes_fused": 7.0e8,
+                "t_unfused_us": 200.0,
+                "lat_base_us": 220.0,
+                "lat_cur_us": 195.0,
+                "dram_actual_bytes": 9.1e8,
+                "profiler_artifact": prof,
+            },
+            {
+                "id": "aux_op",
+                "flops": 1.85e11,
+                "bytes_fused": 7.0e7,
+                "lat_base_us": 120.0,
+                "lat_cur_us": 115.0,
+                "profiler_artifact": prof,
+            },
+        ],
+    }
+    p1 = tmp_path / "r1.json"
+    p1.write_text(json.dumps(r1), encoding="utf-8")
+    s1 = judge_round(r1, p1, wcfg, tmp_path / "out1", state_doc=st, dead_ends_path=de, strict=True)
+    st = sync_round_to_state(cfg, "w_sfu_reuse", "sess-1", s1)
+    sig1 = st["target_matrix"]["softcap_vjp::b200"]["metric_basis_sig"]
+
+    # Round 2 adds sfu_ops + tries shared_base_reuse_boundary WITHOUT shared_base_target_id -> blocked!
+    fa_no_ref = _valid_audit(prof, reason_code="shared_base_reuse_boundary")
+    r2 = json.loads(json.dumps(r1))
+    r2["round"] = 2
+    r2["items"][0].update(
+        {
+            "sfu_ops": 5.4e8,  # 150 us SFU > 100 us HBM -> shifts bottleneck to sfu & changes metric_basis_sig!
+            "t_unfused_us": 260.0,
+            "lat_cur_us": 255.0,
+            "vs_base_ci": {"lo": 1.01, "hi": 1.03},
+            "vs_prev_ci": {"lo": 0.995, "hi": 1.004},
+            "judge_signoff_path": _mk_signoff(tmp_path, "softcap_vjp", attested=True),
+            "fusion_audit": fa_no_ref,
+        }
+    )
+    p2 = tmp_path / "r2.json"
+    p2.write_text(json.dumps(r2), encoding="utf-8")
+    s2 = judge_round(r2, p2, wcfg, tmp_path / "out2", state_doc=st, dead_ends_path=de, strict=True)
+    it2 = next(x for x in s2["items"] if x["id"] == "softcap_vjp")
+    assert it2["metric_basis_sig"] != sig1  # SFU addition forces basis_changed!
+    assert it2["bottleneck_engine"] == "sfu"
+    assert it2["status"] == "OPEN"
+    assert "shared_base_target_id" in it2["reason"]
+
+    # Round 3 supplies shared_base_target_id -> DONE_WALL + persisted & inherited bottleneck_engine + dram_traffic_ratio
+    r3 = json.loads(json.dumps(r2))
+    r3["round"] = 3
+    r3["items"][0]["fusion_audit"]["shared_base_target_id"] = "aux_op"
+    p3 = tmp_path / "r3.json"
+    p3.write_text(json.dumps(r3), encoding="utf-8")
+    s3 = judge_round(r3, p3, wcfg, tmp_path / "out3", state_doc=st, dead_ends_path=de, strict=True)
+    st = sync_round_to_state(cfg, "w_sfu_reuse", "sess-1", s3)
+    assert st["target_matrix"]["softcap_vjp::b200"]["status"] == "LOCKED"
+    assert st["target_matrix"]["softcap_vjp::b200"]["bottleneck_engine"] == "sfu"
+    assert st["target_matrix"]["softcap_vjp::b200"]["dram_traffic_ratio"] == pytest.approx(1.30, rel=1e-3)
+    svg3 = Path(s3["artifacts"]["svg"]).read_text(encoding="utf-8")
+    html3 = Path(s3["artifacts"]["html"]).read_text(encoding="utf-8")
+    assert "[sfu]" in svg3
+    assert "[sfu]" in html3
+    assert "traffic 1.30x" in html3
+
+    # Next round inherits bottleneck_engine & dram_traffic_ratio on LOCKED target
+    r4 = {"gpu": "b200", "round": 4, "items": [r1["items"][1]]}
+    p4 = tmp_path / "r4.json"
+    p4.write_text(json.dumps(r4), encoding="utf-8")
+    s4 = judge_round(r4, p4, wcfg, tmp_path / "out4", state_doc=st, dead_ends_path=de, strict=True)
+    inh = next(x for x in s4["items"] if x["id"] == "softcap_vjp")
+    assert inh["inherited"] is True
+    assert inh["bottleneck_engine"] == "sfu"
+    assert inh["dram_traffic_ratio"] == pytest.approx(1.30, rel=1e-3)
+
+
+def test_rank_fusion_candidates_exact_four_engine_delta() -> None:
+    specs = load_gpu_specs()
+    spec = {
+        "op": "new_model_layer",
+        "gpu": "b200",
+        "category": "multi_serial",
+        "precision": "bf16",
+        "layer_us": 2000.0,
+        "e2e_gain_floor_pct": 0.3,
+        "top_k": 2,
+        "buckets": [],
+        "candidates": [
+            {
+                # HBM-bound high-gap chain -> fuse_r1_direct, saves 100 us (5% of layer)
+                "id": "head_vjp_chain",
+                "flops": 1.0e9,
+                "bytes_fused": 7.0e8,  # 100 us
+                "sub_kernels": [{"bytes": 7.0e8}, {"bytes": 7.0e8}],  # 200 us -> delta 100 us
+            },
+            {
+                # Compute-bound TC chain where intermediate HBM is completely hidden or no extra bytes -> exempt!
+                "id": "compute_bound_gemm",
+                "flops": 3.7e12,       # 2000 us TC
+                "bytes_fused": 7.0e7,  # 10 us HBM
+                "sub_kernels": [{"flops": 3.7e12, "bytes": 7.0e7}],  # delta == 0
+            },
+            {
+                # Shared base already exists -> reuse_shared (not duplicated!)
+                "id": "res_rmsnorm",
+                "shared_base_exists": True,
+                "shared_base_target_id": "common_res_rmsnorm",
+                "bytes_fused": 7.0e8,
+                "sub_kernels": [{"bytes": 7.0e8}, {"bytes": 7.0e8}],
+            },
+            {
+                # Hard legality veto -> vetoed
+                "id": "allreduce_gemm_cut",
+                "veto_code": "global_cross_cta_barrier",
+                "bytes_fused": 7.0e8,
+                "sub_kernels": [{"bytes": 7.0e8}, {"bytes": 7.0e8}],
+            },
+            {
+                # Compute-bound chain with extra HBM epilogue -> stabilize_main_engine_then_epilogue, saves 40 us (2%)
+                "id": "moe_epilogue_chain",
+                "flops": 3.7e11,       # 200 us TC
+                "bytes_fused": 7.0e7,  # 10 us HBM
+                "bytes_unfused": 3.5e8,  # +280 MB = +40 us -> gap=16.7%, delta=40 us
+            },
+        ],
+    }
+    res = evaluate_spec(spec, specs)
+    cr = res["candidate_ranking"]
+    assert cr["selected_candidates"] == ["head_vjp_chain", "moe_epilogue_chain"]
+    by_name = {r["name"]: r for r in cr["ranked"]}
+    assert by_name["head_vjp_chain"]["decision"] == "fuse_candidate"
+    assert by_name["head_vjp_chain"]["r1_strategy"] == "fuse_r1_direct"
+    assert by_name["head_vjp_chain"]["delta_us"] == pytest.approx(100.0, rel=1e-2)
+    assert by_name["head_vjp_chain"]["e2e_gain_ub_pct"] == pytest.approx(5.0, rel=1e-2)
+    assert by_name["moe_epilogue_chain"]["decision"] == "fuse_candidate"
+    assert by_name["moe_epilogue_chain"]["r1_strategy"] == "stabilize_main_engine_then_epilogue"
+    assert by_name["moe_epilogue_chain"]["delta_us"] == pytest.approx(40.0, rel=1e-2)
+    assert by_name["compute_bound_gemm"]["decision"] == "exempt"
+    assert by_name["res_rmsnorm"]["decision"] == "reuse_shared"
+    assert by_name["allreduce_gemm_cut"]["decision"] == "vetoed"
+
+
+def test_round1_judge_p0_hardening_suite(tmp_path: Path) -> None:
+    from kernel_sol_opt.state import check_stop, select_next
+
+    prof = _mk_prof(tmp_path)
+    (tmp_path / "m.json").write_text("{}", encoding="utf-8")
+    cfg = {
+        "_config_path": str(tmp_path / "kso.yaml"),
+        "_base_dir": str(tmp_path),
+        "project": {"name": "demo", "source_paths": ["src/"], "real_data_manifest": str(tmp_path / "m.json")},
+        "paths": {"runs_dir": str(tmp_path / "runs")},
+        "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+        "windows": [
+            {
+                "tag": "w2d",
+                "worktree": str(tmp_path),
+                "state_file": str(tmp_path / "runs" / "state_w2d.json"),
+                "gpus": ["b200", "h100_sxm"],
+                "require_unfused_accounting": True,
+                "targets": [
+                    {
+                        "id": "gemm_big",
+                        "name": "Big GEMM",
+                        "category": "multi_serial",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        "small_m_latency": True,  # Even if flagged, compute-bound must NOT drop to 86.96%!
+                        "gpus": ["b200", "h100_sxm"],
+                        "priority": "P0",
+                        "e2e_share": 0.3,
+                        "budget_accept_rounds": 4,
+                    },
+                    {
+                        "id": "small_quant",
+                        "name": "Small Quant Ref",
+                        "category": "single_2d",
+                        "base_class": "small_ref",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        "gpus": ["b200"],
+                        "priority": "P2",
+                        "e2e_share": 0.01,
+                    },
+                ],
+            },
+            {
+                "tag": "w3d",
+                "worktree": str(tmp_path),
+                "state_file": str(tmp_path / "runs" / "state_w3d.json"),
+                "gpus": ["b200"],
+                "depends_windows": ["w2d"],
+                "targets": [
+                    {
+                        "id": "ep_comm",
+                        "name": "EP Comm",
+                        "category": "comm_3d",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        "gpus": ["b200"],
+                        "priority": "P0",
+                        "e2e_share": 0.3,
+                    }
+                ],
+            },
+        ],
+    }
+    w2d = cfg["windows"][0]
+    st2d = init_window_state(cfg, "w2d", "s1", max_active=2)
+    # 1. small_ref initialized as LOCKED and never promoted to ACTIVE; GPU-balanced promotion covers both GPUs
+    assert st2d["target_matrix"]["small_quant::b200"]["status"] == "LOCKED"
+    nxt = select_next(cfg, "w2d", session_id="s1", max_active=2)
+    assert set(nxt["active_targets"]) == {"gemm_big::b200", "gemm_big::h100_sxm"}
+
+    # 2. Client rN.json cannot override physical_sol_practical_pct, priority, or self-declare blocked_external with ledger!
+    # Also small_m_latency on TC-bound kernel (89% SOL) must NOT pass via 86.96% floor!
+    r1 = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "gemm_big",
+                "physical_sol_practical_pct": 50.0,  # Tamper attempt!
+                "priority": "P2",                    # Tamper attempt!
+                "blocked_external": True,            # Tamper attempt with ledger!
+                "blocker_evidence": "Fake client self-declared external blocker string.",
+                "flops": 1.85e12,                    # 1000 us TC on B200 prac (1850 TF/s)
+                "bytes_fused": 7.0e7,                # 10 us HBM
+                "lat_base_us": 1200.0,
+                "lat_cur_us": 1120.0,                # 89.29% practical SOL (would pass 86.96% bug, must fail 92%!)
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p1 = tmp_path / "r1_tamper.json"
+    p1.write_text(json.dumps(r1), encoding="utf-8")
+    s1 = judge_round(r1, p1, w2d, tmp_path / "out_t1", state_doc=st2d, strict=True)
+    it1 = next(x for x in s1["items"] if x["id"] == "gemm_big")
+    assert it1["status"] == "OPEN"  # Not BLOCKED_EXTERNAL, not DONE_SOL (89.3% < 92%)!
+    assert it1["priority"] == "P0"  # Contract priority preserved!
+
+    # 3. Multi-bucket regression blocks DONE_SOL even if aggregate looks fast!
+    r2_bkt = {
+        "gpu": "b200",
+        "round": 2,
+        "items": [
+            {
+                "id": "gemm_big",
+                "flops": 1.85e12,
+                "bytes_fused": 7.0e7,
+                "lat_base_us": 1200.0,
+                "lat_cur_us": 1020.0,  # 98% aggregate
+                "buckets": [
+                    {"name": "prefill_32k", "flops": 1.85e12, "bytes_fused": 7.0e7, "lat_cur_us": 1020.0, "vs_base_ci": {"lo": 1.15, "hi": 1.20}},
+                    {"name": "decode_b1", "flops": 1.85e10, "bytes_fused": 7.0e7, "lat_cur_us": 12.0, "vs_base_ci": {"lo": 0.90, "hi": 0.95}},
+                ],
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p2 = tmp_path / "r2_bkt.json"
+    p2.write_text(json.dumps(r2_bkt), encoding="utf-8")
+    s2 = judge_round(r2_bkt, p2, w2d, tmp_path / "out_t2", state_doc=st2d, strict=True)
+    assert next(x for x in s2["items"] if x["id"] == "gemm_big")["status"] == "REGRESSION"
+
+    # 4. Multi-GPU window: clearing b200 while h100_sxm still ACTIVE returns GPU_CLEARED_WINDOW_OPEN (exit_code=2)!
+    r3_b200_ok = {
+        "gpu": "b200",
+        "round": 3,
+        "items": [
+            {
+                "id": "gemm_big",
+                "flops": 1.85e12,
+                "bytes_fused": 7.0e7,
+                "lat_base_us": 1200.0,
+                "lat_cur_us": 1050.0,  # 95.2% >= 92%
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p3 = tmp_path / "r3_b200.json"
+    p3.write_text(json.dumps(r3_b200_ok), encoding="utf-8")
+    s3 = judge_round(r3_b200_ok, p3, w2d, tmp_path / "out_t3", state_doc=st2d, strict=True)
+    assert s3["verdict"] == "GPU_CLEARED_WINDOW_OPEN"
+    assert s3["exit_code"] == 2
+
+    # 5. depends_windows barrier blocks w3d check_stop while w2d is not s2_cleared!
+    init_window_state(cfg, "w3d", "s3d", max_active=1)
+    cs3d = check_stop(cfg, "w3d")
+    assert cs3d["allow_gpu_release"] is False
+    assert any(b["window"] == "w2d" for b in cs3d["blocking_windows"])
+
+    # 6. L2 resident warning + hybrid nvlink_bytes/ib_bytes on comm_3d
+    specs = load_gpu_specs()
+    b200 = specs["gpus"]["b200"]
+    m_l2 = compute_item_sol(
+        {"category": "multi_serial", "precision": "bf16", "bytes_fused": 4.0e7, "bytes_unfused": 8.0e7, "lat_cur_us": 0.0},
+        b200,
+    )
+    assert m_l2["l2_resident_warning"] is not None
+    m_hyb = compute_item_sol(
+        {
+            "category": "comm_3d",
+            "comm_topology": "hierarchical",
+            "nvlink_bytes": 4.5e7,  # 100 us at 450 GB/s
+            "ib_bytes": 3.6e6,      # 100 us at 36 GB/s -> hierarchical total = 200 us
+            "t_local_us": 200.0,
+            "lat_cur_us": 220.0,
+        },
+        b200,
+    )
+    assert m_hyb["t_sol_prac_us"] == pytest.approx(200.0, rel=1e-2)
+    assert m_hyb["t_unfused_us"] == pytest.approx(400.0, rel=1e-2)
+
+
+def test_round2_p1_fixes_contract_strip_small_ref_depends_hash_and_bucket_isolation(tmp_path: Path) -> None:
+    from kernel_sol_opt.config import compute_contract_sha256
+    from kernel_sol_opt.state import check_stop, load_state, state_path_for_window
+
+    prof = _mk_prof(tmp_path)
+    (tmp_path / "m.json").write_text("{}", encoding="utf-8")
+    cfg = {
+        "_config_path": str(tmp_path / "kso.yaml"),
+        "_base_dir": str(tmp_path),
+        "project": {"name": "demo", "source_paths": ["src/"], "real_data_manifest": str(tmp_path / "m.json")},
+        "paths": {"runs_dir": str(tmp_path / "runs")},
+        "gates": {"L0_STATIC": {"cmd": "echo ok", "required_for_s3": True}},
+        "windows": [
+            {
+                "tag": "w2d",
+                "worktree": str(tmp_path),
+                "state_file": str(tmp_path / "runs" / "state_w2d.json"),
+                "gpus": ["b200"],
+                "targets": [
+                    {
+                        "id": "moe_big",
+                        "name": "MoE Big",
+                        "category": "multi_serial",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        # NOTE: small_m_latency intentionally OMITTED from tcfg!
+                        "gpus": ["b200"],
+                        "priority": "P0",
+                        "e2e_share": 0.3,
+                    },
+                    {
+                        "id": "small_q",
+                        "name": "Small Quant",
+                        "category": "single_2d",
+                        "base_class": "small_ref",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        "gpus": ["b200"],
+                        "priority": "P2",
+                        "e2e_share": 0.01,
+                    },
+                ],
+            },
+            {
+                "tag": "w3d",
+                "worktree": str(tmp_path),
+                "state_file": str(tmp_path / "runs" / "state_w3d.json"),
+                "gpus": ["b200"],
+                "depends_windows": ["w2d"],
+                "targets": [
+                    {
+                        "id": "ep_c",
+                        "name": "EP C",
+                        "category": "comm_3d",
+                        "precision": "bf16",
+                        "track": "forward_0ulp",
+                        "gpus": ["b200"],
+                        "priority": "P0",
+                        "e2e_share": 0.3,
+                    }
+                ],
+            },
+        ],
+    }
+    st2d = init_window_state(cfg, "w2d", "s1", max_active=2)
+
+    # P1-1: Omitted default key `small_m_latency` MUST be stripped from rN.json (cannot inject true + fake 5000us floor!)
+    r_inj = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {
+                "id": "moe_big",
+                "small_m_latency": True,
+                "small_m_floor_us": 5000.0,
+                "flops": 1.85e12,
+                "bytes_fused": 7.0e7,
+                "lat_base_us": 6000.0,
+                "lat_cur_us": 5500.0,
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p_inj = tmp_path / "r_inj.json"
+    p_inj.write_text(json.dumps(r_inj), encoding="utf-8")
+    s_inj = judge_round(r_inj, p_inj, cfg["windows"][0], tmp_path / "out_inj", state_doc=st2d, strict=True)
+    assert next(x for x in s_inj["items"] if x["id"] == "moe_big")["status"] == "OPEN"
+
+    # P1-2: Submitting a small_ref target to S2 returns exit_code=3 (REJECT_SMALL_REF_IN_S2) without mutating state
+    r_sref = {
+        "gpu": "b200",
+        "round": 1,
+        "items": [
+            {"id": "moe_big", "flops": 1.85e12, "bytes_fused": 7.0e7, "lat_base_us": 1200.0, "lat_cur_us": 1150.0, "profiler_artifact": prof},
+            {"id": "small_q", "flops": 1.0e9, "bytes_fused": 1.0e7, "lat_base_us": 10.0, "lat_cur_us": 10.0, "profiler_artifact": prof},
+        ],
+    }
+    p_sr = tmp_path / "r_sr.json"
+    p_sr.write_text(json.dumps(r_sref), encoding="utf-8")
+    s_sr = judge_round(r_sref, p_sr, cfg["windows"][0], tmp_path / "out_sr", state_doc=st2d, strict=True)
+    assert s_sr["exit_code"] == 3
+    assert s_sr["verdict"] == "REJECT_SMALL_REF_IN_S2"
+
+    # P1-3: depends_windows is locked in contract_sha256 (deleting it changes hash!) & check_stop persists allow_gpu_release=False
+    h_with_dep = compute_contract_sha256(cfg, "w3d")
+    cfg_no_dep = json.loads(json.dumps(cfg))
+    cfg_no_dep["windows"][1].pop("depends_windows")
+    assert compute_contract_sha256(cfg_no_dep, "w3d") != h_with_dep
+    init_window_state(cfg, "w3d", "s3d", max_active=1)
+    cs3 = check_stop(cfg, "w3d")
+    assert cs3["allow_gpu_release"] is False
+    assert load_state(state_path_for_window(cfg, "w3d"))["allow_gpu_release"] is False
+
+    # P1-4: Bucket without CI detects latency regression AND does NOT inherit parent aggregate small_m_floor_us
+    r_bkt = {
+        "gpu": "b200",
+        "round": 2,
+        "items": [
+            {
+                "id": "moe_big",
+                "small_m_floor_us": 5000.0,
+                "flops": 1.85e12,
+                "bytes_fused": 7.0e7,
+                "lat_base_us": 1200.0,
+                "lat_cur_us": 1020.0,
+                "buckets": [
+                    {"name": "decode_b1", "flops": 1.0e9, "bytes_fused": 7.0e7, "lat_base_us": 10.0, "lat_cur_us": 12.0},
+                ],
+                "profiler_artifact": prof,
+            }
+        ],
+    }
+    p_bkt = tmp_path / "r_bkt2.json"
+    p_bkt.write_text(json.dumps(r_bkt), encoding="utf-8")
+    s_bkt = judge_round(r_bkt, p_bkt, cfg["windows"][0], tmp_path / "out_bkt2", state_doc=st2d, strict=True)
+    assert next(x for x in s_bkt["items"] if x["id"] == "moe_big")["status"] == "REGRESSION"
+
+
+
+

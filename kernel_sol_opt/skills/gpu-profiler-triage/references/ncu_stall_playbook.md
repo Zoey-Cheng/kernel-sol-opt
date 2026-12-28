@@ -17,3 +17,14 @@ ncu --target-processes all --kernel-name-base demangled \
 4. **Tail wave quantization (`blocks % sm_count != 0`)**: Retile `BLOCK_M`/`BLOCK_N` or switch to persistent tile scheduling tuned to exact SM counts (`H20=78`, `H100=132`, `B200=148`, `GB300=152`).
 5. **High SFU / transcendental time (Softmax, SiLU, RoPE)**: On `GB300 (SM103)` exploit 2x SFU throughput; on `H100/B200` fuse epilogue math into tensor-core overlap windows without breaking forward `0-ULP` rounding order.
 6. **Launch-bound tiny M (`<15 us`)**: Enable CUDA Graphs and Programmatic Dependent Launch (PDL) on SM90+/SM100+ to overlap epilogue with next-kernel prologue.
+
+## Overlap Reference Patterns (No Universal Auto-Search Exists)
+
+Follow NVIDIA Nsight Compute's **Analysis-Driven Optimization (ADO)** loop (`SOL -> Stall -> Source line -> single targeted refactor -> absolute latency check`). No single open-source engine automatically discovers optimal intra-kernel overlap across all fused operators; select from established reference templates matching the NCU stall regime:
+
+- **Compiler-level parameter sweep first**: Triton `num_stages` / `warp_specialize` (Meta TLX) or TileLang `autotuner` (`tile_shape x num_stages x warp layout`) before hand-writing low-level barriers.
+- **Hand-written Hopper/Blackwell GEMM & fused schedules (NVIDIA CUTLASS 3.x `CollectiveBuilder`)**:
+  - `KernelTmaWarpSpecialized`: producer TMA load warps decoupled from consumer MMA warps (fixes `long_scoreboard`).
+  - `KernelTmaWarpSpecializedCooperative`: multiple math warpgroups cooperating on large output tiles (high data reuse at Large-M).
+  - `KernelTmaWarpSpecializedPingpong`: persistent 1-producer / 2-consumer alternating schedule overlapping Tensor Core MMA with SFU/epilogue math (same core pattern used by **FlashAttention-3/4**, `arXiv:2603.05451`, paired with Blackwell TMEM).
+- **Multi-GPU comm overlap**: offload communication to Copy Engines / SHARP / `multimem` (`DeepEP` / `NCCL`) so comm CTAs do not starve local compute SMs.

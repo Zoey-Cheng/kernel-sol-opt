@@ -18,66 +18,54 @@ import re
 from pathlib import Path
 from typing import Any
 
-from kernel_sol_opt.gate import sha256_file
+from kernel_sol_opt.fusion import (
+    FORBIDDEN_EVIDENCE_PHRASES as _FORBIDDEN_EVIDENCE_PHRASES,
+    NON_FUSIBLE_REASON_CODES as _NON_FUSIBLE_REASON_CODES,
+    OVERLAP_MECHANISMS as _OVERLAP_MECHANISMS,
+    is_valid_audit_text as _is_valid_audit_text,
+    verify_fusion_audit as _verify_fusion_audit,
+)
+from kernel_sol_opt.gate import (
+    VALID_PROF_TOOLS as _VALID_PROF_TOOLS,
+    extract_profiler_evidence as _extract_profiler_evidence,
+    sha256_file,
+)
 from kernel_sol_opt.report import CLEARED_STATUSES, write_round_report
 from kernel_sol_opt.sol import compute_item_sol, load_gpu_specs, scale_theo_to_practical
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_VALID_PROF_TOOLS = ("ncu", "nsys", "nsight")
-_NON_FUSIBLE_REASON_CODES = {
-    "smem_tmem_reg_overflow",
-    "global_cross_cta_barrier",
-    "forward_0ulp_reduction_order",
-    "fused_prototype_slower",
-    "comm_dependency_serialization",
-}
-_OVERLAP_MECHANISMS = {
-    "warp_specialized_tma_mma",
-    "multistage_async_cp",
-    "pingpong_sfu_mma",
-    "comm_compute_stream_overlap",
-    "persistent_cta_pipeline",
-}
-_FORBIDDEN_EVIDENCE_PHRASES = {"todo", "tbd", "placeholder", "n/a", "none", "null", "same as above"}
 
 
-def _extract_profiler_evidence(item: dict[str, Any], strict: bool = True) -> tuple[bool, str, str, str | None]:
-    art = item.get("profiler_artifact")
-    if not isinstance(art, dict) and item.get("artifact_path"):
-        # Support flat dead_ends.jsonl layout (`tool` + `artifact_path` + optional `artifact_sha256`) with identical fail-closed SHA check
-        art = {
-            "tool": item.get("tool") or item.get("profiler_tool") or "",
-            "path": item.get("artifact_path"),
-            "sha256": item.get("artifact_sha256") or item.get("sha256") or "",
-            "summary": item.get("summary") or "",
-        }
-    if isinstance(art, dict):
-        tool = str(art.get("tool", "")).strip().lower()
-        path_s = str(art.get("path", "")).strip()
-        sha = str(art.get("sha256", "")).strip()
-        if any(k in tool for k in _VALID_PROF_TOOLS) and "compute-sanitizer" not in tool:
-            p = Path(path_s) if path_s else None
-            if p and p.is_file():
-                real_sha = sha256_file(p)
-                if sha and real_sha.lower() != sha.lower():
-                    return False, tool, f"artifact sha256 mismatch for {path_s}", None
-                return True, tool, str(art.get("summary") or f"{tool} {p.name} sha={real_sha[:12]}"), real_sha
-            if not strict and _SHA256_RE.match(sha) and path_s:
-                return True, tool, str(art.get("summary") or f"{tool} {path_s} sha={sha[:12]}"), sha
-        return False, tool or "none", "invalid or missing profiler_artifact", None
-
-    if strict:
-        return False, "none", "fail-closed mode requires profiler_artifact pointing to an existing local file", None
-
-    tool = str(item.get("profiler_tool", "")).strip().lower()
-    ev = str(item.get("profiler_evidence") or "").strip()
-    if "compute-sanitizer" in tool or "compute-sanitizer" in ev.lower():
-        return False, "compute-sanitizer", "compute-sanitizer is not a performance profiler", None
-    ok = any(k in (tool + " " + ev.lower()) for k in _VALID_PROF_TOOLS) and len(ev) >= 16
-    return ok, (tool or "ncu/nsys"), ev, None
+def _verify_benchmark_receipt(
+    item: dict[str, Any],
+    strict: bool = True,
+) -> tuple[bool, str | None, str]:
+    """Verify optional external benchmark receipt (e.g. fast/+1 campaign JSON)."""
+    rpath = item.get("benchmark_receipt_path")
+    if rpath:
+        p = Path(str(rpath))
+        if not p.is_file():
+            return False, None, f"benchmark_receipt_path not found: {p}"
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return False, None, f"benchmark_receipt_path invalid JSON: {exc}"
+        if not isinstance(doc, dict) or not doc:
+            return False, None, "benchmark receipt JSON must be a non-empty object"
+        if doc.get("passed") is False:
+            return False, None, "benchmark receipt reports passed=false"
+        return True, sha256_file(p), "verified"
+    if not strict and item.get("benchmark_receipt_ok"):
+        return True, None, "non-strict override"
+    return False, None, "missing benchmark_receipt_path"
 
 
-def _verify_judge_signoff(item: dict[str, Any], strict: bool = True) -> tuple[bool, str | None, dict[str, Any] | None]:
+def _verify_judge_signoff(
+    item: dict[str, Any],
+    strict: bool = True,
+    gpu_key: str = "",
+    floor_rev: int | None = None,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
     sign_path = item.get("judge_signoff_path")
     if sign_path:
         p = Path(str(sign_path))
@@ -90,137 +78,21 @@ def _verify_judge_signoff(item: dict[str, Any], strict: bool = True) -> tuple[bo
         tid = str(item.get("id") or item.get("name"))
         signed = bool(doc.get("signed", False))
         verdict = str(doc.get("verdict", "")).upper()
-        id_ok = (not doc.get("target_id")) or str(doc.get("target_id")) == tid
-        if signed and id_ok and verdict in ("DONE_WALL", "WALL"):
+        raw_tid = str(doc.get("target_id") or "").strip()
+        id_ok = (raw_tid == tid) if strict else ((not raw_tid) or raw_tid == tid)
+        raw_gpu = str(doc.get("gpu") or "").strip().lower()
+        gpu_ok = (not raw_gpu) or (not gpu_key) or (raw_gpu == gpu_key.lower())
+        raw_frev = doc.get("floor_revision")
+        try:
+            frev_ok = (raw_frev is None) or (floor_rev is None) or (int(raw_frev) == int(floor_rev))
+        except (TypeError, ValueError):
+            frev_ok = False
+        if signed and id_ok and gpu_ok and frev_ok and verdict in ("DONE_WALL", "WALL"):
             return True, sha256_file(p), doc
         return False, None, None
     if strict:
         return False, None, None
     return bool(item.get("judge_signed", False)), None, None
-
-
-def _is_valid_audit_text(text: Any, min_len: int = 24) -> bool:
-    s = str(text or "").strip()
-    if len(s) < min_len:
-        return False
-    low = s.lower()
-    if low in _FORBIDDEN_EVIDENCE_PHRASES:
-        return False
-    if any(tok in low for tok in ("placeholder", "todo", "tbd")):
-        return False
-    return True
-
-
-def _verify_fusion_audit(
-    item: dict[str, Any],
-    signoff_doc: dict[str, Any] | None,
-    dead_ends: list[dict[str, Any]],
-    strict: bool = True,
-) -> tuple[bool, str, dict[str, Any]]:
-    """Fail-closed audit proving non-fusibility + intra/inter-kernel overlap before DONE_WALL."""
-    audit_doc: dict[str, Any] | None = None
-    audit_path = item.get("fusion_audit_path")
-    if audit_path:
-        p = Path(str(audit_path))
-        if not p.is_file():
-            return False, f"fusion_audit_path not found: {audit_path}", {}
-        try:
-            loaded = json.loads(p.read_text(encoding="utf-8"))
-        except Exception as exc:
-            return False, f"corrupt fusion_audit_path JSON: {exc}", {}
-        if not isinstance(loaded, dict):
-            return False, "fusion_audit_path JSON must be an object", {}
-        audit_doc = loaded
-    elif isinstance(item.get("fusion_audit"), dict):
-        audit_doc = dict(item["fusion_audit"])
-    elif isinstance(signoff_doc, dict) and isinstance(signoff_doc.get("fusion_audit"), dict):
-        audit_doc = dict(signoff_doc["fusion_audit"])
-
-    if not isinstance(audit_doc, dict):
-        return False, "missing fusion_audit (supply fusion_audit, fusion_audit_path, or embed in judge_signoff)", {}
-
-    errs: list[str] = []
-
-    # Strict mode requires independent Judge sign-off to explicitly attest fusion_audit
-    if strict:
-        signoff_attested = isinstance(signoff_doc, dict) and (
-            signoff_doc.get("fusion_audit_verified") is True or isinstance(signoff_doc.get("fusion_audit"), dict)
-        )
-        if not signoff_attested:
-            errs.append("judge_signoff must set fusion_audit_verified=true or embed fusion_audit")
-
-    # Part 1: Hard non-fusibility proof for intermediate tensors / serial dependency
-    reason_code = str(audit_doc.get("non_fusible_reason_code") or "").strip().lower()
-    if reason_code not in _NON_FUSIBLE_REASON_CODES:
-        errs.append(f"invalid non_fusible_reason_code='{reason_code}' (allowed: {sorted(_NON_FUSIBLE_REASON_CODES)})")
-    if not _is_valid_audit_text(audit_doc.get("non_fusible_evidence")):
-        errs.append("non_fusible_evidence must be >=24 chars of non-placeholder proof")
-
-    proto_sha: str | None = None
-    if reason_code == "fused_prototype_slower":
-        proto_art = audit_doc.get("prototype_profiler_artifact")
-        proto_hyp = str(audit_doc.get("prototype_hypothesis_id") or "").strip()
-        proto_ok = False
-        if isinstance(proto_art, dict):
-            p_ok, _, p_det, p_sha = _extract_profiler_evidence({"profiler_artifact": proto_art}, strict=strict)
-            if p_ok:
-                proto_ok = True
-                proto_sha = p_sha
-            else:
-                errs.append(f"prototype_profiler_artifact rejected: {p_det}")
-        elif proto_hyp:
-            matched = [
-                de
-                for de in dead_ends
-                if str(de.get("hypothesis_id")) == proto_hyp
-                and bool(de.get("fused_prototype", False))
-                and float(de.get("gain_ub", 1.0)) <= 0.0
-            ]
-            if matched:
-                proto_ok = True
-            else:
-                errs.append(
-                    f"prototype_hypothesis_id='{proto_hyp}' not found in verified dead_ends with fused_prototype=true and gain_ub<=0"
-                )
-        if not proto_ok and not any("prototype_" in e for e in errs):
-            errs.append("fused_prototype_slower requires verified prototype_profiler_artifact or fused_prototype dead_end")
-
-    # Part 2: Intra-kernel (TMA/MMA/SFU) or inter-kernel (compute/comm) overlap proof
-    if audit_doc.get("overlap_attempted") is not True:
-        errs.append("overlap_attempted must be true")
-    ov_mech = str(audit_doc.get("overlap_mechanism") or "").strip().lower()
-    if ov_mech not in _OVERLAP_MECHANISMS:
-        errs.append(f"invalid overlap_mechanism='{ov_mech}' (allowed: {sorted(_OVERLAP_MECHANISMS)})")
-    if not _is_valid_audit_text(audit_doc.get("overlap_evidence")):
-        errs.append("overlap_evidence must be >=24 chars of non-placeholder ncu/nsys proof")
-
-    ov_sha: str | None = None
-    ov_art = audit_doc.get("overlap_profiler_artifact")
-    if strict:
-        if not isinstance(ov_art, dict):
-            errs.append("strict mode requires overlap_profiler_artifact (verified local ncu/nsys file)")
-        else:
-            o_ok, _, o_det, o_sha = _extract_profiler_evidence({"profiler_artifact": ov_art}, strict=True)
-            if not o_ok:
-                errs.append(f"overlap_profiler_artifact rejected: {o_det}")
-            else:
-                ov_sha = o_sha
-    elif isinstance(ov_art, dict):
-        o_ok, _, o_det, o_sha = _extract_profiler_evidence({"profiler_artifact": ov_art}, strict=False)
-        if not o_ok:
-            errs.append(f"overlap_profiler_artifact rejected: {o_det}")
-        else:
-            ov_sha = o_sha
-
-    meta = {
-        "non_fusible_reason_code": reason_code or None,
-        "overlap_mechanism": ov_mech or None,
-        "overlap_profiler_sha": ov_sha,
-        "prototype_profiler_sha": proto_sha,
-    }
-    if errs:
-        return False, "; ".join(errs), meta
-    return True, "verified", meta
 
 
 def _read_ci(ci_obj: Any, fallback_lo: Any = None, fallback_hi: Any = None) -> tuple[float | None, float | None]:
@@ -289,15 +161,16 @@ def _compute_history_stalled(
     wall_delta_pct: float,
     min_distinct_hyps: int,
     allow_self_reported: bool,
+    strict: bool = True,
 ) -> tuple[bool, list[str]]:
     """Check wall stagnation ONLY via incremental `vs_prev_ci` across distinct hypotheses [R2-1, F3].
 
     Key invariants:
-    - If the latest submitted round itself achieved a meaningful incremental gain
-      (`cur_gain_ub >= wall_delta_pct`), the target is NOT stalled — older dead-ends never
-      override a live speedup.
-    - Dead-ends stamped with `round` / `after_round` earlier than the most recent winning round
-      are automatically retired from the current stall streak.
+    - R0 / baseline rounds (`round == 0` or `is_baseline: true`) establish baseline latency only
+      and never count as a stalled optimization hypothesis.
+    - Regressed rounds (`vs_prev_ci.hi < 0.99` or latency regression) never count as stalled
+      hypotheses and never overwrite `prev_lat`/`prev_ratio`.
+    - In strict mode, historical rounds without verified profiler evidence cannot satisfy wall stall.
     """
     hist_attempts: list[tuple[str, float, int]] = []
     prev_lat: float | None = None
@@ -311,6 +184,15 @@ def _compute_history_stalled(
         ratio = entry.get("ratio_vs_practical_overlap", entry.get("ratio_vs_ideal_overlap"))
         _, prev_hi = _read_ci(entry.get("vs_prev_ci"), entry.get("prev_ci_lo"), entry.get("prev_ci_hi"))
         e_round = int(entry.get("_round", entry.get("round", h_idx)))
+        is_r0 = (e_round == 0) or bool(entry.get("is_baseline", False))
+
+        if is_r0:
+            if lat > 0:
+                prev_lat = lat
+            if ratio is not None:
+                prev_ratio = float(ratio)
+            latest_is_real_win = False
+            continue
 
         # Detect signoff replay of the exact same unchanged best point (lat/ratio unchanged vs previous round)
         unchanged_replay = (
@@ -322,6 +204,14 @@ def _compute_history_stalled(
                 and abs(float(ratio) - prev_ratio) <= 1e-6
             )
         )
+
+        is_reg_entry = bool(
+            (prev_hi is not None and prev_hi < 0.99)
+            or (prev_hi is None and prev_lat is not None and prev_lat > 0 and lat > prev_lat * 1.01)
+        )
+        if is_reg_entry:
+            latest_is_real_win = False
+            continue
 
         gain_ub: float | None = None
         if unchanged_replay:
@@ -339,7 +229,11 @@ def _compute_history_stalled(
                 last_win_round = max(last_win_round, e_round)
                 latest_is_real_win = True
             if hyp and not unchanged_replay:
-                hist_attempts.append((hyp, gain_ub, e_round))
+                prof_ok = True
+                if strict and gain_ub < wall_delta_pct:
+                    prof_ok, _, _, _ = _extract_profiler_evidence(entry, strict=True)
+                if prof_ok:
+                    hist_attempts.append((hyp, gain_ub, e_round))
         if lat > 0:
             prev_lat = lat
         if ratio is not None:
@@ -441,12 +335,23 @@ def evaluate_item(
     e2e_gain_floor_pct: float = 0.3,
     strict: bool = True,
     allow_self_reported: bool = False,
+    has_ledger: bool = False,
+    gpu_key: str = "",
+    known_target_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     cat = str(item.get("category", "single_2d"))
     track = str(item.get("track", "forward_0ulp"))
     priority = str(item.get("priority", "P1")).upper()
     e2e_share = max(1e-4, float(item.get("e2e_share", 0.1)))
     floor_rev = int(item.get("floor_revision", 1))
+
+    if str(item.get("base_class", "")).lower() == "small_ref":
+        return {
+            "status": "OPEN",
+            "reason": "base_class='small_ref' targets are 0-ULP reference only and must not enter S2 speed tuning.",
+            "speedup": 1.0,
+            "floor_revision": floor_rev,
+        }
 
     lat_base = float(item.get("lat_base_us", 0.0))
     lat_cur = float(item.get("lat_cur_us", 0.0))
@@ -455,7 +360,7 @@ def evaluate_item(
     base_lo, base_hi = _read_ci(item.get("vs_base_ci"), item.get("ci_lo"), item.get("ci_hi"))
     prev_lo, prev_hi = _read_ci(item.get("vs_prev_ci"), item.get("prev_ci_lo"), item.get("prev_ci_hi"))
 
-    if item.get("blocked_external"):
+    if item.get("blocked_external") and not (strict and has_ledger):
         bev = str(item.get("blocker_evidence") or "").strip()
         if len(bev) >= 16:
             return {
@@ -468,6 +373,45 @@ def evaluate_item(
 
     computed = compute_item_sol(item, gpu_spec)
     t_floor_us = float(computed["t_floor_us"] or gpu_spec["latency_floor_us"]["simple"])
+
+    # Optional multi-bucket evaluation: isolate per-bucket metrics (no aggregate field leak!)
+    bucket_summaries: list[dict[str, Any]] = []
+    bucket_reg_names: list[str] = []
+    raw_buckets = item.get("buckets")
+    if isinstance(raw_buckets, list) and raw_buckets and cat != "comm_3d":
+        b_base_cfg = {
+            k: item[k]
+            for k in ("category", "precision", "latency_floor_class", "comm_mode")
+            if k in item
+        }
+        reg_lim_b = float(thresholds.get("regression_ci_hi", 0.99))
+        for bi, b in enumerate(raw_buckets):
+            if not isinstance(b, dict):
+                continue
+            b_name = str(b.get("name") or f"bucket_{bi}")
+            b_merged = {**b_base_cfg, **b}
+            bm = compute_item_sol(b_merged, gpu_spec)
+            _, b_base_hi = _read_ci(b.get("vs_base_ci"), b.get("ci_lo"), b.get("ci_hi"))
+            _, b_prev_hi = _read_ci(b.get("vs_prev_ci"), b.get("prev_ci_lo"), b.get("prev_ci_hi"))
+            b_cis = [x for x in (b_base_hi, b_prev_hi) if x is not None]
+            if b_cis:
+                if min(b_cis) < reg_lim_b:
+                    bucket_reg_names.append(b_name)
+            else:
+                b_lb = float(b.get("lat_base_us", 0.0) or 0.0)
+                b_lc = float(b.get("lat_cur_us", 0.0) or 0.0)
+                if b_lb > 0.0 and b_lc > 0.0 and (b_lb / b_lc) < 0.97:
+                    bucket_reg_names.append(b_name)
+            bucket_summaries.append(
+                {
+                    "name": b_name,
+                    "sol_practical_pct": bm.get("sol_practical_pct"),
+                    "sol_theo_pct": bm.get("sol_theo_pct"),
+                    "unfused_sol_pct": bm.get("unfused_sol_pct"),
+                    "fusion_gap_pct": bm.get("fusion_gap_pct"),
+                    "bottleneck_engine": bm.get("bottleneck_engine"),
+                }
+            )
 
     if cat == "comm_3d":
         ratio_prac = computed["ratio_vs_practical_overlap"]
@@ -495,6 +439,26 @@ def evaluate_item(
     derived_ai, derived_tf = _derive_ai_tf(item)
     oss_ratio, sota_meta, sota_warns, sota_invalid = _validate_oss_sota(item, lat_base, lat_cur)
     acct_warns: list[str] = []
+    if computed.get("l2_resident_warning"):
+        acct_warns.append(str(computed["l2_resident_warning"]))
+    knee_roof_us = float(thresholds.get("small_m_knee_roof_us", 10.0))
+    if (
+        cat != "comm_3d"
+        and bool(computed.get("below_small_m_knee"))
+        and computed.get("t_sol_prac_us") is not None
+        and float(computed["t_sol_prac_us"]) <= knee_roof_us
+    ):
+        acct_warns.append(
+            f"Working set below small-M knee (t_sol={float(computed['t_sol_prac_us']):.2f}us <= {knee_roof_us:.1f}us); "
+            "switch to small_m_latency / hot_l2 regime before chasing large-M HBM roofline."
+        )
+    if bucket_summaries:
+        b_pracs = [float(b["sol_practical_pct"]) for b in bucket_summaries if b.get("sol_practical_pct") is not None]
+        b_theos = [float(b["sol_theo_pct"]) for b in bucket_summaries if b.get("sol_theo_pct") is not None]
+        if b_pracs and (sol_prac is None or min(b_pracs) < sol_prac):
+            sol_prac = min(b_pracs)
+        if b_theos and (sol_theo is None or max(b_theos) > sol_theo):
+            sol_theo = max(b_theos)
     if cat == "comm_3d":
         flops_raw = float(item.get("flops", 0.0) or 0.0)
         t_loc_raw = float(item.get("t_local_us", 0.0) or 0.0)
@@ -539,13 +503,16 @@ def evaluate_item(
         if (cat == "comm_3d" and ratio_prac is not None and float(ratio_prac) > 0.0)
         else sol_prac
     )
-    fusion_audit_required = bool(
-        eff_unfused_pct is not None
-        and eff_fusion_gap is not None
-        and float(eff_fusion_gap) >= gap_trigger
-        and achieved_pct is not None
-        and float(achieved_pct) <= float(eff_unfused_pct) + bt_margin
-    )
+    def _needs_audit(u_pct: float | None, gap_pct: float | None) -> bool:
+        return bool(
+            u_pct is not None
+            and gap_pct is not None
+            and float(gap_pct) >= gap_trigger
+            and achieved_pct is not None
+            and float(achieved_pct) <= float(u_pct) + bt_margin
+        )
+
+    fusion_audit_required = _needs_audit(eff_unfused_pct, eff_fusion_gap) or _needs_audit(cur_unfused_pct, cur_fusion_gap)
 
     common_meta: dict[str, Any] = {
         "speedup": round(speedup, 4),
@@ -557,6 +524,10 @@ def evaluate_item(
         "sol_practical_pct": round(sol_prac, 2) if sol_prac is not None else None,
         "unfused_sol_pct": round(float(eff_unfused_pct), 2) if eff_unfused_pct is not None else None,
         "fusion_gap_pct": round(float(eff_fusion_gap), 2) if eff_fusion_gap is not None else None,
+        "bottleneck_engine": computed.get("bottleneck_engine"),
+        "dram_traffic_ratio": computed.get("dram_traffic_ratio"),
+        "l2_regime": computed.get("l2_regime"),
+        "below_small_m_knee": bool(computed.get("below_small_m_knee", False)),
         "fusion_audit_required": fusion_audit_required,
         "fusion_audit_verified": None,
         "fusion_audit_status": "required_pending" if fusion_audit_required else "exempt",
@@ -595,6 +566,14 @@ def evaluate_item(
             **common_meta,
         }
 
+    if bucket_reg_names:
+        return {
+            "status": "REGRESSION",
+            "reason": f"Per-bucket regression detected in {bucket_reg_names} (all shape buckets must remain non-regressing)",
+            **common_meta,
+            "bucket_summaries": bucket_summaries,
+        }
+
     # 2. HARD REGRESSION (checks BOTH vs R0 and vs previous best [R2-1])
     reg_lim = float(thresholds.get("regression_ci_hi", 0.99))
     ci_hi_candidates = [x for x in (base_hi, prev_hi) if x is not None]
@@ -609,8 +588,57 @@ def evaluate_item(
             **common_meta,
         }
 
+    # 2b. HARD MEMORY & +1 CANARY GATES (never trade OOM or unaligned tail cliff for speed)
+    peak_mem_lim = float(thresholds.get("memory_peak_max_ratio", 1.05))
+    saved_mem_lim = float(thresholds.get("memory_saved_max_ratio", 1.015))
+    plus1_lim = float(thresholds.get("plus1_canary_max_ratio", 1.25))
+
+    peak_ratio = item.get("peak_memory_ratio")
+    if peak_ratio is None and item.get("peak_memory_bytes") and item.get("base_peak_memory_bytes"):
+        bpb = float(item["base_peak_memory_bytes"])
+        if bpb > 0:
+            peak_ratio = float(item["peak_memory_bytes"]) / bpb
+    if peak_ratio is not None and float(peak_ratio) > peak_mem_lim:
+        return {
+            "status": "REGRESSION",
+            "reason": f"MEMORY_REGRESSION: peak memory ratio {float(peak_ratio):.3f}x > {peak_mem_lim:.3f}x limit.",
+            "peak_memory_ratio": round(float(peak_ratio), 4),
+            **common_meta,
+        }
+
+    saved_ratio = item.get("saved_memory_ratio")
+    if saved_ratio is None and item.get("saved_memory_bytes") and item.get("base_saved_memory_bytes"):
+        bsb = float(item["base_saved_memory_bytes"])
+        if bsb > 0:
+            saved_ratio = float(item["saved_memory_bytes"]) / bsb
+    if saved_ratio is not None and float(saved_ratio) > saved_mem_lim:
+        return {
+            "status": "REGRESSION",
+            "reason": f"MEMORY_REGRESSION: saved activation memory ratio {float(saved_ratio):.3f}x > {saved_mem_lim:.3f}x limit.",
+            "saved_memory_ratio": round(float(saved_ratio), 4),
+            **common_meta,
+        }
+
+    plus1_ratio = item.get("canary_plus1_ratio")
+    if plus1_ratio is None and item.get("canary_plus1_us") and lat_cur > 0:
+        plus1_ratio = float(item["canary_plus1_us"]) / lat_cur
+    if plus1_ratio is not None and float(plus1_ratio) > plus1_lim:
+        return {
+            "status": "REGRESSION",
+            "reason": f"CANARY_PLUS1_REGRESSION: +1 unaligned length ratio {float(plus1_ratio):.3f}x > {plus1_lim:.3f}x limit.",
+            "canary_plus1_ratio": round(float(plus1_ratio), 4),
+            **common_meta,
+        }
+
+    req_receipt = bool(item.get("require_benchmark_receipt", False))
+    receipt_ok, receipt_sha, receipt_detail = _verify_benchmark_receipt(item, strict=strict)
+    if receipt_sha:
+        common_meta["benchmark_receipt_sha"] = receipt_sha
+    if req_receipt:
+        common_meta["benchmark_receipt_status"] = "verified" if receipt_ok else f"missing:{receipt_detail}"
+
     has_prof, prof_tool, _, prof_sha = _extract_profiler_evidence(item, strict=strict)
-    has_judge, judge_sha, judge_doc = _verify_judge_signoff(item, strict=strict)
+    has_judge, judge_sha, judge_doc = _verify_judge_signoff(item, strict=strict, gpu_key=gpu_key, floor_rev=floor_rev)
     base_wall_gain = float(thresholds.get("wall_base_gain_floor_pct", 1.5))
     min_hyps = int(thresholds.get("wall_min_distinct_hypotheses", 2))
     wall_delta = max(base_wall_gain, e2e_gain_floor_pct / e2e_share)
@@ -621,6 +649,7 @@ def evaluate_item(
         wall_delta_pct=wall_delta,
         min_distinct_hyps=min_hyps,
         allow_self_reported=allow_self_reported,
+        strict=strict,
     )
     common_meta.update(
         {
@@ -634,7 +663,13 @@ def evaluate_item(
         common_meta["dead_ends_skipped"] = dead_ends_skipped
 
     def _finalize_done_wall(wall_reason: str) -> dict[str, Any]:
-        """Enforce fail-closed fusion_audit before granting DONE_WALL (never falls through to DONE_BUDGET)."""
+        """Enforce fail-closed fusion_audit & optional receipt before granting DONE_WALL."""
+        if req_receipt and not receipt_ok:
+            return {
+                "status": "OPEN",
+                "reason": f"DONE_WALL blocked: require_benchmark_receipt=true ({receipt_detail}).",
+                **common_meta,
+            }
         if require_unfused_acct and cat in ("multi_serial", "onchip_coupled") and eff_unfused_pct is None:
             meta_open = {**common_meta, "fusion_audit_status": "missing_unfused_accounting", "fusion_audit_verified": False}
             return {
@@ -647,7 +682,9 @@ def evaluate_item(
             }
         if not fusion_audit_required:
             return {"status": "DONE_WALL", "reason": wall_reason, **common_meta}
-        fa_ok, fa_detail, fa_meta = _verify_fusion_audit(item, judge_doc, dead_ends, strict=strict)
+        fa_ok, fa_detail, fa_meta = _verify_fusion_audit(
+            item, judge_doc, dead_ends, strict=strict, known_target_ids=known_target_ids
+        )
         meta_fa = {**common_meta, "fusion_audit_meta": fa_meta}
         if not fa_ok:
             meta_fa["fusion_audit_verified"] = False
@@ -673,6 +710,12 @@ def evaluate_item(
         ch = thresholds.get("comm_hybrid", {})
         target_ratio = float(ch.get("max_ratio_sm_only", 1.05) if comm_mode == "sm_only" else ch.get("max_ratio_ce_sharp", 1.03))
         if ratio_prac <= target_ratio:
+            if req_receipt and not receipt_ok:
+                return {
+                    "status": "OPEN",
+                    "reason": f"3D overlap {ratio_prac:.3f}x <= {target_ratio:.2f}x, blocked by require_benchmark_receipt ({receipt_detail}).",
+                    **common_meta,
+                }
             if has_prof:
                 return {
                     "status": "DONE_SOL",
@@ -702,10 +745,13 @@ def evaluate_item(
     else:
         oss_ok = float(oss_ratio) <= max_tax
 
-    if item.get("small_m_latency", False):
+    all_buckets_launch = (
+        all(b.get("bottleneck_engine") == "launch" for b in bucket_summaries)
+        if bucket_summaries
+        else True
+    )
+    if item.get("small_m_latency", False) and computed.get("bottleneck_engine") == "launch" and all_buckets_launch:
         eff_floor = t_floor_us
-        if sol_prac is not None and sol_prac > 0 and lat_cur > 0:
-            eff_floor = max(eff_floor, lat_cur * (sol_prac / 100.0))
         if lat_cur > 0 and lat_cur <= eff_floor * lat_max_ratio and oss_ok:
             if has_prof:
                 return {
@@ -724,6 +770,12 @@ def evaluate_item(
 
     assert sol_prac is not None
     if sol_prac >= phys_prac_line and oss_ok:
+        if req_receipt and not receipt_ok:
+            return {
+                "status": "OPEN",
+                "reason": f"Practical SOL {sol_prac:.1f}% >= {phys_prac_line:.0f}%, blocked by require_benchmark_receipt ({receipt_detail}).",
+                **common_meta,
+            }
         if has_prof:
             return {
                 "status": "DONE_SOL",
@@ -804,15 +856,18 @@ def _metric_basis_sig(item: dict[str, Any], lat_base: float) -> str:
         except Exception:
             return str(v)
 
-    return "|".join(
-        [
-            _fmt(item.get("flops")),
-            _fmt(item.get("bytes_fused", item.get("bytes"))),
-            _fmt(lat_base),
-            _fmt(item.get("t_local_us")),
-            _fmt(item.get("t_comm_us")),
-        ]
-    )
+    parts = [
+        _fmt(item.get("flops")),
+        _fmt(item.get("bytes_fused", item.get("bytes"))),
+        _fmt(lat_base),
+        _fmt(item.get("t_local_us")),
+        _fmt(item.get("t_comm_us")),
+    ]
+    simt_v = float(item.get("simt_flops", 0.0) or 0.0)
+    sfu_v = float(item.get("sfu_ops", 0.0) or 0.0)
+    if simt_v > 0.0 or sfu_v > 0.0:
+        parts.extend([f"simt={_fmt(simt_v)}", f"sfu={_fmt(sfu_v)}"])
+    return "|".join(parts)
 
 
 def _derive_ai_tf(item: dict[str, Any], lat_override_us: float | None = None) -> tuple[float | None, float | None]:
@@ -839,7 +894,13 @@ def _derive_ai_tf(item: dict[str, Any], lat_override_us: float | None = None) ->
 def _r0_practical_sol(item: dict[str, Any], gpu_spec: dict[str, Any]) -> float | None:
     """Compute R0 on the SAME practical axis as R1+ (fixes F5 fake jump)."""
     lat_base = float(item.get("lat_base_us", 0.0))
-    if lat_base > 0 and (float(item.get("flops", 0.0)) > 0 or float(item.get("bytes_fused", item.get("bytes", 0.0))) > 0):
+    has_raw = (
+        float(item.get("flops", 0.0) or 0.0) > 0
+        or float(item.get("simt_flops", 0.0) or 0.0) > 0
+        or float(item.get("sfu_ops", 0.0) or 0.0) > 0
+        or float(item.get("bytes_fused", item.get("bytes", 0.0)) or 0.0) > 0
+    )
+    if lat_base > 0 and has_raw:
         c0 = compute_item_sol(item, gpu_spec, lat_override_us=lat_base)
         if c0["sol_practical_pct"] is not None:
             return round(float(c0["sol_practical_pct"]), 2)
@@ -912,6 +973,39 @@ def judge_round(
     matrix = (state_doc or {}).get("target_matrix", {})
     round_ledger = (state_doc or {}).get("round_ledger", [])
 
+    _CONTRACT_LOCKED_KEYS = (
+        "category",
+        "op_subtype",
+        "precision",
+        "track",
+        "priority",
+        "e2e_share",
+        "budget_accept_rounds",
+        "comm_mode",
+        "small_m_latency",
+        "layer",
+        "base_class",
+        "sota_required",
+        "sota_require_provenance",
+        "require_unfused_accounting",
+        "require_benchmark_receipt",
+        "physical_sol_practical_pct",
+    )
+
+    def _merge_contract_authoritative(raw_sub: dict[str, Any], tcfg_item: dict[str, Any]) -> dict[str, Any]:
+        out_m = dict(raw_sub)
+        for ck in _CONTRACT_LOCKED_KEYS:
+            out_m.pop(ck, None)
+            if ck in tcfg_item:
+                out_m[ck] = tcfg_item[ck]
+        if "require_unfused_accounting" not in tcfg_item and window_cfg.get("require_unfused_accounting"):
+            out_m["require_unfused_accounting"] = bool(window_cfg["require_unfused_accounting"])
+        if "sota_require_provenance" not in tcfg_item and window_cfg.get("sota_require_provenance"):
+            out_m["sota_require_provenance"] = bool(window_cfg["sota_require_provenance"])
+        if "require_benchmark_receipt" not in tcfg_item and window_cfg.get("require_benchmark_receipt"):
+            out_m["require_benchmark_receipt"] = bool(window_cfg["require_benchmark_receipt"])
+        return out_m
+
     # Build per-(target_id, floor_revision) history from ledger input files [F2, R2-2]
     history_by_key: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for rec in round_ledger:
@@ -927,7 +1021,7 @@ def judge_round(
         for pit in prev_doc.get("items", []):
             pid = str(pit.get("id") or pit.get("name"))
             frev = int(pit.get("floor_revision", prev_doc.get("floor_revision", 1)))
-            pit_copy = {**contract_targets.get(pid, {}), **pit}
+            pit_copy = _merge_contract_authoritative(pit, contract_targets.get(pid, {}))
             pit_copy["_round"] = int(prev_doc.get("round", rec.get("round", 0)) or 0)
             history_by_key.setdefault((pid, frev), []).append(pit_copy)
 
@@ -935,6 +1029,24 @@ def judge_round(
     for raw_it in round_doc.get("items", []):
         tid = str(raw_it.get("id") or raw_it.get("name"))
         submitted[tid] = dict(raw_it)
+
+    # Reject accidental submission of base_class='small_ref' targets before mutating state
+    invalid_small_refs = [
+        tid for tid in submitted
+        if tid in contract_targets and str(contract_targets[tid].get("base_class", "")).lower() == "small_ref"
+    ]
+    if invalid_small_refs:
+        return {
+            "exit_code": 3,
+            "verdict": "REJECT_SMALL_REF_IN_S2",
+            "gpu": gpu_key,
+            "round": round_idx,
+            "window_tag": window_tag,
+            "input_path": str(Path(input_path).resolve()),
+            "invalid_targets": invalid_small_refs,
+            "hint": "base_class='small_ref' targets are 0-ULP reference only and must not be submitted to S2 speed rounds.",
+            "items": [],
+        }
 
     # Validate completeness: every ACTIVE / REOPEN target MUST be reported; QUEUED / LOCKED / BLOCKED may be omitted [F2]
     missing_active: list[str] = []
@@ -981,6 +1093,8 @@ def judge_round(
                         "sol_theo_pct": mrec.get("best_sol_theo_pct"),
                         "unfused_sol_pct": mrec.get("unfused_sol_pct"),
                         "fusion_gap_pct": mrec.get("fusion_gap_pct"),
+                        "bottleneck_engine": mrec.get("bottleneck_engine"),
+                        "dram_traffic_ratio": mrec.get("dram_traffic_ratio"),
                         "fusion_audit_status": mrec.get("fusion_audit_status"),
                         "ratio_vs_practical_overlap": mrec.get("best_ratio"),
                         "floor_revision": int(mrec.get("floor_revision", 1)),
@@ -1005,24 +1119,27 @@ def judge_round(
             # QUEUED / R0_PENDING omitted from round submission stay untouched!
             continue
 
-        # Merge contract metadata + durable state floor_revision & budget into submitted item [F2]
-        merged = {**tcfg, **submitted[tid]}
+        # Contract-authoritative merge: strip ALL _CONTRACT_LOCKED_KEYS from client rN.json first
+        merged = _merge_contract_authoritative(submitted[tid], tcfg)
         merged["id"] = tid
-        merged["name"] = str(merged.get("name") or tcfg.get("name") or tid)
-        if "require_unfused_accounting" not in merged and window_cfg.get("require_unfused_accounting"):
-            merged["require_unfused_accounting"] = bool(window_cfg["require_unfused_accounting"])
-        # Lock floor_revision to durable state when present (prevents client-supplied bump wiping history)
+        merged["name"] = str(tcfg.get("name") or merged.get("name") or tid)
+        # Lock floor_revision and budget_used_rounds to durable state when present
         if mrec and mrec.get("floor_revision") is not None:
             merged["floor_revision"] = int(mrec["floor_revision"])
         else:
             merged["floor_revision"] = int(submitted[tid].get("floor_revision", round_doc.get("floor_revision", 1)))
-        if "budget_used_rounds" not in submitted[tid] and mrec:
-            merged["budget_used_rounds"] = int(mrec.get("budget_used_rounds", 0))
+        if mrec and mrec.get("budget_used_rounds") is not None:
+            merged["budget_used_rounds"] = int(mrec["budget_used_rounds"])
+        elif "budget_used_rounds" not in merged:
+            merged["budget_used_rounds"] = 0
 
         frev = int(merged["floor_revision"])
         merged["_round"] = round_idx
         hist = list(history_by_key.get((tid, frev), [])) + [merged]
         dead_ends, dead_ends_skipped = _load_verified_dead_ends(dead_ends_path, tid, gpu_key, frev, strict=strict)
+        all_known_ids = {str(t["id"]) for t in window_cfg.get("targets", [])} | {
+            str(v.get("target_id")) for v in matrix.values() if isinstance(v, dict) and v.get("target_id")
+        }
 
         ev = evaluate_item(
             merged,
@@ -1034,6 +1151,9 @@ def judge_round(
             e2e_gain_floor_pct=e2e_floor,
             strict=strict,
             allow_self_reported=(not has_ledger and not strict),
+            has_ledger=has_ledger,
+            gpu_key=gpu_key,
+            known_target_ids=all_known_ids,
         )
 
         # Build clean practical-axis trajectory R0 -> R1..RN [F5]
@@ -1069,17 +1189,26 @@ def judge_round(
 
         items_eval.append({"id": tid, "name": merged["name"], "category": merged["category"], "trajectory": traj, **ev})
 
-    # Determine overall round verdict & exit code
+    # Determine overall round verdict & exit code (multi-GPU aware!)
     statuses = [it["status"] for it in items_eval]
     has_queued_remaining = any(
         str((matrix.get(f"{tid}::{gpu_key}") or {}).get("status", "ACTIVE")) in ("QUEUED", "R0_PENDING")
         and tid not in submitted
         for tid in contract_targets
     )
+    other_gpus_open = any(
+        str(rec.get("gpu") or (mkey.split("::")[-1] if "::" in mkey else "")).lower() != gpu_key
+        and str(rec.get("status", "ACTIVE")) not in ("LOCKED", "BLOCKED_EXTERNAL")
+        for mkey, rec in matrix.items()
+        if isinstance(rec, dict)
+    )
     if "FLOOR_INVALIDATED" in statuses:
         verdict, exit_code = "FLOOR_INVALIDATED", 4
     elif items_eval and all(s in CLEARED_STATUSES for s in statuses) and not has_queued_remaining:
-        verdict, exit_code = "ALLOW_STOP", 0
+        if other_gpus_open:
+            verdict, exit_code = "GPU_CLEARED_WINDOW_OPEN", 2
+        else:
+            verdict, exit_code = "ALLOW_STOP", 0
     else:
         verdict, exit_code = "CONTINUE_NEXT_ROUND", 2
 

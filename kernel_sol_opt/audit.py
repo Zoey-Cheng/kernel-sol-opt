@@ -139,8 +139,31 @@ def audit_window(cfg: dict[str, Any], window_tag: str | None = None, worktree_ov
             }
         )
 
+    # Cross-window actual changed-file conflict check (distinct worktrees only; hard violation if forbid_cross_window_overlap=true)
+    cross_conflicts: list[dict[str, Any]] = []
+    forbid_cross = bool(proj.get("forbid_cross_window_overlap", False))
+    if len(results) > 1:
+        file_owners: dict[str, dict[str, str]] = {}
+        for r in results:
+            for cf in r["changed_files"]:
+                if any(path_matches_rule(cf, sp) for sp in src_paths):
+                    file_owners.setdefault(cf, {})[r["worktree"]] = r["window"]
+        for cf, wt_map in sorted(file_owners.items()):
+            if len(wt_map) > 1:
+                uniq = sorted(set(wt_map.values()))
+                v = {
+                    "window": ",".join(uniq),
+                    "rule": "cross_window_file_conflict",
+                    "file": cf,
+                    "detail": f"Source file modified concurrently across windows {uniq}",
+                }
+                cross_conflicts.append(v)
+                if forbid_cross:
+                    all_violations.append(v)
+
     return {
         "passed": len(all_violations) == 0,
         "violation_count": len(all_violations),
+        "cross_window_conflicts": cross_conflicts,
         "windows": results,
     }
