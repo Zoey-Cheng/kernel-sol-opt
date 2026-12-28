@@ -103,6 +103,7 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
     out: dict[str, float | None] = {
         "sol_theo_pct": None,
         "sol_practical_pct": None,
+        "unfused_sol_pct": None,
         "ratio_vs_practical_overlap": None,
         "ratio_vs_theo_floor": None,
         "t_floor_us": t_floor,
@@ -138,9 +139,14 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
                 t_local_theo = max(t_math_t, t_hbm_t)
 
         if t_local_prac is not None and t_comm_prac is not None:
-            t_ideal_prac = max(t_floor, float(t_local_prac), float(t_comm_prac))
+            t_loc_f = float(t_local_prac)
+            t_com_f = float(t_comm_prac)
+            t_ideal_prac = max(t_floor, t_loc_f, t_com_f)
             if t_ideal_prac > 0:
                 out["ratio_vs_practical_overlap"] = lat_us / t_ideal_prac
+            # SOLAR pre-hoc 3D Unfused (zero-overlap serial) SOL: max(T_local, T_comm) / (T_local + T_comm)
+            if t_loc_f > 0.0 and t_com_f > 0.0:
+                out["unfused_sol_pct"] = (max(t_loc_f, t_com_f) / (t_loc_f + t_com_f)) * 100.0
 
         # B4: Theoretical floor NEVER uses conservative practical bandwidth (e.g. 450 GB/s on 900 GB/s NVLink5).
         t_emp = item.get("t_floor_empirical_us")
@@ -167,6 +173,10 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
             out["sol_theo_pct"] = (t_sol_theo / lat_us) * 100.0
         if t_sol_prac > 0:
             out["sol_practical_pct"] = (t_sol_prac / lat_us) * 100.0
+            # Optional pre-hoc SOLAR Unfused SOL (analytical sub-kernel sum, strictly independent of measured lat_us)
+            t_unfused_us = item.get("t_unfused_us")
+            if t_unfused_us is not None and float(t_unfused_us) > t_sol_prac:
+                out["unfused_sol_pct"] = (t_sol_prac / float(t_unfused_us)) * 100.0
     return out
 
 
