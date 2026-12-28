@@ -566,6 +566,12 @@ def _sync_round_to_state_unlocked(
             rec["latest_sol_theo_pct"] = it["sol_theo_pct"]
         if it.get("ratio_vs_practical_overlap") is not None:
             rec["latest_ratio"] = it["ratio_vs_practical_overlap"]
+        if it.get("unfused_sol_pct") is not None:
+            rec["unfused_sol_pct"] = it["unfused_sol_pct"]
+        if it.get("fusion_gap_pct") is not None:
+            rec["fusion_gap_pct"] = it["fusion_gap_pct"]
+        if it.get("fusion_audit_status") is not None:
+            rec["fusion_audit_status"] = it["fusion_audit_status"]
 
         if jstat != "REGRESSION" and (basis_changed or sp_val >= float(rec.get("best_speedup", 1.0))):
             rec["best_speedup"] = sp_val
@@ -583,8 +589,10 @@ def _sync_round_to_state_unlocked(
             rec["floor_revision"] = int(rec.get("floor_revision", 1)) + 1
             rec["status"] = "ACTIVE"
         elif jstat == "DONE_WALL":
-            # Guard against bypassing >=2 distinct hypotheses [F3]
+            # Guard against bypassing >=2 distinct hypotheses [F3] or unverified fusion_audit
             if len(it.get("distinct_hypotheses") or []) < 2:
+                rec["status"] = "ACTIVE"
+            elif it.get("fusion_audit_required") and not it.get("fusion_audit_verified"):
                 rec["status"] = "ACTIVE"
             else:
                 rec["status"] = "LOCKED"

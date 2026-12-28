@@ -21,8 +21,12 @@
 - **Exit 1 · `DONE_SOL`**:
   - 2D `>= 92%` calibrated `practical_*` ceiling (or `small_m_latency <= 1.15x t_floor`) + SOTA floor met; OR 3D `<= 1.03x` (`ce_sharp`) / `<= 1.05x` (`sm_only`).
   - **Mandatory proof**: existing local `ncu`/`nsys` artifact file with matching SHA-256 (`compute-sanitizer` is rejected).
-- **Exit 2 · `DONE_WALL`**:
+- **Exit 2 · `DONE_WALL` (with Fail-Closed `fusion_audit` Gate)**:
   - History ledger + verified `dead_ends.jsonl` (filtered strictly by `(target_id, gpu, floor_revision)`) prove `>= 2` distinct `hypothesis_id`s with `vs_prev_ci.hi` gain `< max(1.5%, e2e_gain_floor_pct / e2e_share)`, PLUS verified profiler artifact SHA-256, PLUS independent Judge sign-off JSON file (`signed: true, verdict: "DONE_WALL"`).
+  - **Fail-Closed `fusion_audit` Gate**: Whenever `unfused_sol_pct` is present, `fusion_gap_pct >= 15%`, and achieved efficiency has not broken past `unfused_sol_pct + 3.0%` (`sol_practical_pct` for 2D, `100 / ratio_vs_practical_overlap` for 3D), `judge.py` blocks `DONE_WALL` (returning `OPEN`, never silently falling through to `DONE_BUDGET`) unless a verified `fusion_audit` (attested by `judge_signoff` via `fusion_audit_verified: true` or embedded `fusion_audit`) proves BOTH:
+    1. **Non-fusibility of intermediate tensors**: `non_fusible_reason_code` in `{smem_tmem_reg_overflow, global_cross_cta_barrier, forward_0ulp_reduction_order, fused_prototype_slower, comm_dependency_serialization}` + `non_fusible_evidence` (`>=24` chars, non-placeholder); `fused_prototype_slower` additionally requires a verified `prototype_profiler_artifact` or a `dead_ends.jsonl` entry with `fused_prototype: true` and `gain_ub <= 0`.
+    2. **Intra/Inter-kernel Overlap**: `overlap_attempted: true` + `overlap_mechanism` in `{warp_specialized_tma_mma, multistage_async_cp, pingpong_sfu_mma, comm_compute_stream_overlap, persistent_cta_pipeline}` + `overlap_evidence` (`>=24` chars) + local verified `overlap_profiler_artifact` (`ncu`/`nsys` SHA-256, never `compute-sanitizer`).
+  - **Anti-Drop Protection**: Within a `floor_revision` (locked to durable state), `judge.py` inherits the maximum prior `fusion_gap_pct` so omitting or shrinking `t_unfused_us` on later rounds cannot bypass `fusion_audit`. Atomic kernels without `unfused_sol_pct` or pure 3D comm (`t_local_us == 0`) are automatically exempt.
 - **Exit 3 · `DONE_BUDGET` / `BLOCKED_EXTERNAL`**:
   - Only `route_accepted: true` rounds consume budget. Non-P0 targets retire at cap as `DONE_BUDGET`.
   - **P0 targets cannot self-retire**: they emit `BUDGET_ESCALATE` and require human approval via `kso override escalate --confirm-file <path>` (either retire or `--extend-budget <N>`).

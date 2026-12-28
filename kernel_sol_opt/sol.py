@@ -89,8 +89,64 @@ def scale_theo_to_practical(item: dict[str, Any], gpu: dict[str, Any], sol_theo_
     return sol_theo_pct * (theo / prac) if prac > 0 else sol_theo_pct
 
 
+def _compute_2d_unfused_time_us(
+    item: dict[str, Any],
+    gpu: dict[str, Any],
+    precision: str,
+    t_floor: float,
+    num_launches: int,
+    t_math_prac: float,
+    t_hbm_prac: float,
+    t_sol_prac: float,
+    bytes_fused: float,
+) -> float | None:
+    """Resolve pre-hoc 2D Unfused analytical time (strictly independent of measured latency).
+
+    Priority: explicit `t_unfused_us` -> `sub_kernels` sum -> `bytes_unfused` (> `bytes_fused`).
+    """
+    raw_t = item.get("t_unfused_us")
+    if raw_t is not None and float(raw_t) > 0.0:
+        return float(raw_t)
+
+    bw_prac = hbm_bw_tb_s(gpu, practical=True)
+    simple_floor = float(gpu["latency_floor_us"]["simple"])
+
+    sub_kernels = item.get("sub_kernels")
+    if isinstance(sub_kernels, list) and sub_kernels:
+        total_us = 0.0
+        for sk in sub_kernels:
+            if not isinstance(sk, dict):
+                continue
+            sk_prec = str(sk.get("precision", precision))
+            sk_fcls = str(sk.get("latency_floor_class", "simple"))
+            sk_floor = (
+                float(sk["t_floor_us"])
+                if sk.get("t_floor_us") is not None and float(sk["t_floor_us"]) > 0.0
+                else float(gpu["latency_floor_us"].get(sk_fcls, simple_floor))
+            )
+            sk_flops = float(sk.get("flops", 0.0) or 0.0)
+            sk_bytes = float(sk.get("bytes", sk.get("bytes_fused", 0.0)) or 0.0)
+            sk_math = sk_flops / (peak_tflops(gpu, sk_prec, practical=True) * 1e6) if sk_flops > 0.0 else 0.0
+            sk_hbm = sk_bytes / (bw_prac * 1e6) if sk_bytes > 0.0 else 0.0
+            total_us += max(sk_floor, sk_math, sk_hbm)
+        if total_us > 0.0:
+            return total_us
+
+    raw_bytes_u = item.get("bytes_unfused")
+    if raw_bytes_u is not None and float(raw_bytes_u) > bytes_fused and bw_prac > 0.0:
+        bytes_u = float(raw_bytes_u)
+        extra_launches = max(0, int(item.get("unfused_num_launches", num_launches) or num_launches) - num_launches)
+        extra_floor = extra_launches * simple_floor
+        if t_hbm_prac >= t_math_prac:
+            return max(t_floor + extra_floor, bytes_u / (bw_prac * 1e6))
+        # Compute-bound kernel with extra unfused intermediate HBM traffic serialized outside compute
+        return t_sol_prac + ((bytes_u - bytes_fused) / (bw_prac * 1e6)) + extra_floor
+
+    return None
+
+
 def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us: float | None = None) -> dict[str, float | None]:
-    """Compute theoretical & practical SOL metrics from raw FLOPs / bytes / comm_bytes."""
+    """Compute theoretical, practical, and pre-hoc Unfused SOL metrics from raw FLOPs / bytes / comm_bytes."""
     lat_us = float(lat_override_us if lat_override_us is not None else item.get("lat_cur_us", 0.0))
     cat = str(item.get("category", "single_2d"))
     precision = str(item.get("precision", "bf16"))
@@ -104,12 +160,11 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
         "sol_theo_pct": None,
         "sol_practical_pct": None,
         "unfused_sol_pct": None,
+        "fusion_gap_pct": None,
         "ratio_vs_practical_overlap": None,
         "ratio_vs_theo_floor": None,
         "t_floor_us": t_floor,
     }
-    if lat_us <= 0:
-        return out
 
     flops = float(item.get("flops", 0.0))
     bytes_fused = float(item.get("bytes_fused", item.get("bytes", 0.0)))
@@ -142,11 +197,18 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
             t_loc_f = float(t_local_prac)
             t_com_f = float(t_comm_prac)
             t_ideal_prac = max(t_floor, t_loc_f, t_com_f)
-            if t_ideal_prac > 0:
+            if lat_us > 0 and t_ideal_prac > 0:
                 out["ratio_vs_practical_overlap"] = lat_us / t_ideal_prac
-            # SOLAR pre-hoc 3D Unfused (zero-overlap serial) SOL: max(T_local, T_comm) / (T_local + T_comm)
+            # SOLAR pre-hoc 3D Unfused (zero-overlap serial) SOL: T_ideal / max(T_floor, T_local + T_comm)
             if t_loc_f > 0.0 and t_com_f > 0.0:
-                out["unfused_sol_pct"] = (max(t_loc_f, t_com_f) / (t_loc_f + t_com_f)) * 100.0
+                t_serial = max(t_floor, t_loc_f + t_com_f)
+                if t_serial > t_ideal_prac:
+                    u_pct = (t_ideal_prac / t_serial) * 100.0
+                    out["unfused_sol_pct"] = u_pct
+                    out["fusion_gap_pct"] = max(0.0, 100.0 - u_pct)
+
+        if lat_us <= 0:
+            return out
 
         # B4: Theoretical floor NEVER uses conservative practical bandwidth (e.g. 450 GB/s on 900 GB/s NVLink5).
         t_emp = item.get("t_floor_empirical_us")
@@ -160,23 +222,28 @@ def compute_item_sol(item: dict[str, Any], gpu: dict[str, Any], lat_override_us:
 
     if flops > 0 or bytes_fused > 0:
         # F5: Theoretical SOL excludes `t_floor` so fast kernels (<15 us) don't false-trigger >100.5%.
-        t_sol_theo = max(
-            flops / (peak_tflops(gpu, precision, practical=False) * 1e6) if flops > 0 else 0.0,
-            bytes_fused / (hbm_bw_tb_s(gpu, practical=False) * 1e6) if bytes_fused > 0 else 0.0,
-        )
-        t_sol_prac = max(
-            t_floor,
-            flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0,
-            bytes_fused / (hbm_bw_tb_s(gpu, practical=True) * 1e6) if bytes_fused > 0 else 0.0,
-        )
-        if t_sol_theo > 0:
-            out["sol_theo_pct"] = (t_sol_theo / lat_us) * 100.0
+        t_math_theo = flops / (peak_tflops(gpu, precision, practical=False) * 1e6) if flops > 0 else 0.0
+        t_hbm_theo = bytes_fused / (hbm_bw_tb_s(gpu, practical=False) * 1e6) if bytes_fused > 0 else 0.0
+        t_sol_theo = max(t_math_theo, t_hbm_theo)
+
+        t_math_prac = flops / (peak_tflops(gpu, precision, practical=True) * 1e6) if flops > 0 else 0.0
+        t_hbm_prac = bytes_fused / (hbm_bw_tb_s(gpu, practical=True) * 1e6) if bytes_fused > 0 else 0.0
+        t_sol_prac = max(t_floor, t_math_prac, t_hbm_prac)
+
+        if lat_us > 0:
+            if t_sol_theo > 0:
+                out["sol_theo_pct"] = (t_sol_theo / lat_us) * 100.0
+            if t_sol_prac > 0:
+                out["sol_practical_pct"] = (t_sol_prac / lat_us) * 100.0
+
         if t_sol_prac > 0:
-            out["sol_practical_pct"] = (t_sol_prac / lat_us) * 100.0
-            # Optional pre-hoc SOLAR Unfused SOL (analytical sub-kernel sum, strictly independent of measured lat_us)
-            t_unfused_us = item.get("t_unfused_us")
-            if t_unfused_us is not None and float(t_unfused_us) > t_sol_prac:
-                out["unfused_sol_pct"] = (t_sol_prac / float(t_unfused_us)) * 100.0
+            t_unfused_us = _compute_2d_unfused_time_us(
+                item, gpu, precision, t_floor, num_launches, t_math_prac, t_hbm_prac, t_sol_prac, bytes_fused
+            )
+            if t_unfused_us is not None and t_unfused_us > t_sol_prac:
+                u_pct = (t_sol_prac / t_unfused_us) * 100.0
+                out["unfused_sol_pct"] = u_pct
+                out["fusion_gap_pct"] = max(0.0, 100.0 - u_pct)
     return out
 
 
@@ -188,6 +255,7 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
     gpu = gpu_specs_cfg["gpus"][gpu_key]
     thresholds = gpu_specs_cfg["stopping_thresholds"]
     phys_prac_line = float(thresholds.get("physical_sol_practical_pct", 92.0))
+    fusion_trigger = float(thresholds.get("fusion_gap_trigger_pct", 15.0))
     cat = str(spec.get("category", "single_2d"))
     precision = str(spec.get("precision", "bf16"))
     floor_cls = str(spec.get("latency_floor_class", "simple"))
@@ -203,7 +271,13 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
             "comm_mode": comm_mode,
         }
         m = compute_item_sol(item, gpu)
-        row: dict[str, Any] = {"name": bucket.get("name", "bucket"), "lat_us": float(bucket.get("lat_cur_us", 0.0)), **m}
+        fgap = m["fusion_gap_pct"]
+        row: dict[str, Any] = {
+            "name": bucket.get("name", "bucket"),
+            "lat_us": float(bucket.get("lat_cur_us", 0.0)),
+            **m,
+            "fusion_priority": bool(fgap is not None and fgap >= fusion_trigger),
+        }
         if cat == "comm_3d":
             target_r = float(
                 thresholds["comm_hybrid"]["max_ratio_sm_only"]
@@ -224,5 +298,6 @@ def evaluate_spec(spec: dict[str, Any], gpu_specs_cfg: dict[str, Any]) -> dict[s
         "gpu": gpu_key,
         "category": cat,
         "precision": precision,
+        "fusion_gap_trigger_pct": fusion_trigger,
         "buckets": results,
     }

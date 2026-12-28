@@ -88,6 +88,7 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
     hbm_prac = float(gpu_spec.get("hbm_bw_practical_tb_s", gpu_spec["hbm_bw_tb_s"]))
     bf16_prac = float(gpu_spec.get("bf16_tc_practical_tflops", gpu_spec["bf16_tc_tflops"]))
     fp8_prac = float(gpu_spec.get("fp8_tc_practical_tflops", gpu_spec["fp8_tc_tflops"]))
+    fp32_prac = float(gpu_spec.get("fp32_simt_practical_tflops", gpu_spec.get("fp32_simt_tflops", 50.0)))
 
     two_d = [it for it in items if it.get("category") != "comm_3d"]
     max_item_ai = 0.0
@@ -218,10 +219,31 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
 
     series_elems = []
     label_elems = []
+    has_unfused_marker = False
     for it, col, coords in series_data:
         if len(coords) >= 2:
             pstr = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in coords)
             series_elems.append(f'<polyline points="{pstr}" fill="none" stroke="{col}" stroke-width="2" stroke-linecap="round"/>')
+        u_pct = it.get("unfused_sol_pct")
+        if u_pct is not None and coords:
+            lx = coords[-1][0]
+            sp_cur = it.get("sol_practical_pct")
+            tf_cur = it.get("tf")
+            if tf_cur and sp_cur and float(sp_cur) > 0.0:
+                u_tf = float(tf_cur) * (float(u_pct) / float(sp_cur))
+            else:
+                ai_cur = float(it.get("ai") or 10.0)
+                prec = str(it.get("precision", "bf16")).lower()
+                peak_p = fp8_prac if prec == "fp8" else (fp32_prac if prec == "fp32_simt" else bf16_prac)
+                u_tf = min(peak_p, ai_cur * hbm_prac) * (float(u_pct) / 100.0)
+            if u_tf > 0.0:
+                uy = sy(u_tf)
+                d = 4.6
+                pts = f"{lx:.1f},{uy-d:.1f} {lx+d:.1f},{uy:.1f} {lx:.1f},{uy+d:.1f} {lx-d:.1f},{uy:.1f}"
+                series_elems.append(
+                    f'<polygon points="{pts}" fill="#FAF9F5" stroke="{col}" stroke-width="1.4" stroke-opacity="0.78"/>'
+                )
+                has_unfused_marker = True
         for j, (x, y, lbl) in enumerate(coords):
             r = 4.8 if j == len(coords) - 1 else 3.0
             fill = col if j == len(coords) - 1 else "#FAF9F5"
@@ -243,9 +265,10 @@ def build_2d_roofline_svg(gpu_key: str, gpu_spec: dict[str, Any], items: list[di
                 )
     series_elems.extend(label_elems)
 
+    u_note = " · Diamond=Pre-hoc Unfused SOL" if has_unfused_marker else ""
     return f"""<svg viewBox="0 0 {W} {H}" width="{W}" height="{H}" xmlns="http://www.w3.org/2000/svg">
   <rect width="{W}" height="{H}" fill="#FAF9F5" rx="8"/>
-  <text x="{pl}" y="20" font-size="12.5" font-weight="500" fill="#1F1E1D">{gpu_key.upper()} 2D Practical Roofline (HBM {hbm_prac:.2f} TB/s · BF16 {bf16_prac:.0f} / FP8 {fp8_prac:.0f} TF/s)</text>
+  <text x="{pl}" y="20" font-size="12.5" font-weight="500" fill="#1F1E1D">{gpu_key.upper()} 2D Practical Roofline (HBM {hbm_prac:.2f} TB/s · BF16 {bf16_prac:.0f} / FP8 {fp8_prac:.0f} TF/s{u_note})</text>
   {''.join(grid_lines)}
   <polyline points="{roof_pts(fp8_prac)}" fill="none" stroke="#534AB7" stroke-width="1.6" stroke-dasharray="5 3"/>
   <polyline points="{roof_pts(bf16_prac)}" fill="none" stroke="#185FA5" stroke-width="1.8"/>
@@ -265,11 +288,15 @@ def build_3d_overlap_svg(gpu_key: str, items: list[dict[str, Any]]) -> str:
     row_h = 56
     W, H = 860, 44 + len(comm_items) * row_h
     bars = []
+    has_serial = False
     for i, it in enumerate(comm_items):
         y = 38 + i * row_h
         r_cur = float(it.get("ratio_vs_practical_overlap") or 0.0)
         r_base = float(it.get("ratio_base") or max(r_cur, 1.0))
-        max_r = max(2.0, r_base * 1.1, r_cur * 1.1)
+        u_pct = it.get("unfused_sol_pct")
+        fgap = it.get("fusion_gap_pct")
+        r_serial = (100.0 / float(u_pct)) if (u_pct is not None and float(u_pct) > 0.0 and fgap is not None and float(fgap) >= 15.0) else None
+        max_r = max(2.0, r_base * 1.1, r_cur * 1.1, (r_serial * 1.08) if r_serial is not None else 0.0)
         bw = 420.0
         x0 = 264.0
         w_base = bw * min(1.0, r_base / max_r)
@@ -277,17 +304,24 @@ def build_3d_overlap_svg(gpu_key: str, items: list[dict[str, Any]]) -> str:
         w_ideal = bw * min(1.0, 1.0 / max_r)
         col = SERIES_COLORS[i % len(SERIES_COLORS)]
         short_name = _esc(_trunc(it["name"], 36))
+        serial_line = ""
+        if r_serial is not None:
+            w_ser = bw * min(1.0, r_serial / max_r)
+            serial_line = f'<line x1="{x0+w_ser:.1f}" y1="{y+2}" x2="{x0+w_ser:.1f}" y2="{y+40}" stroke="#5F5E5A" stroke-width="1.3" stroke-dasharray="3 3"/>'
+            has_serial = True
         bars.append(
             f'<text x="16" y="{y+18}" font-size="11" font-weight="500" fill="#1F1E1D">{short_name}</text>'
             f'<text x="16" y="{y+34}" font-size="10" fill="#5F5E5A">{_esc(it["status"])} · {it.get("speedup", 1.0):.2f}x</text>'
             f'<rect x="{x0}" y="{y+6}" width="{w_base:.1f}" height="10" rx="3" fill="#D3D1C7"/>'
             f'<rect x="{x0}" y="{y+20}" width="{w_cur:.1f}" height="14" rx="3" fill="{col}" fill-opacity="0.82"/>'
+            f'{serial_line}'
             f'<line x1="{x0+w_ideal:.1f}" y1="{y+2}" x2="{x0+w_ideal:.1f}" y2="{y+40}" stroke="#993C1D" stroke-width="1.5" stroke-dasharray="4 3"/>'
             f'<text x="{x0+bw+12}" y="{y+28}" font-size="11" fill="#1F1E1D">cur {r_cur:.2f}x (R0 {r_base:.2f}x)</text>'
         )
+    s_note = " · Gray Dashed=Serial Unfused" if has_serial else ""
     return f"""<svg viewBox="0 0 {W} {H}" width="{W}" height="{H}" xmlns="http://www.w3.org/2000/svg">
   <rect width="{W}" height="{H}" fill="#FAF9F5" rx="8"/>
-  <text x="16" y="22" font-size="12.5" font-weight="500" fill="#1F1E1D">{gpu_key.upper()} 3D Multi-GPU Overlap (Gray=R0 · Color=Current · Dashed=1.00x Ideal Floor)</text>
+  <text x="16" y="22" font-size="12.5" font-weight="500" fill="#1F1E1D">{gpu_key.upper()} 3D Multi-GPU Overlap (Gray=R0 · Color=Current{s_note} · Terracotta Dashed=1.00x Ideal Floor)</text>
   {''.join(bars)}
 </svg>"""
 
@@ -324,9 +358,20 @@ def write_round_report(
                 metric = f"{float(sp_val):.1f}% prac (theo {float(st_val):.1f}%)"
             else:
                 metric = f"{float(sp_val):.1f}% prac"
+        u_pct = it.get("unfused_sol_pct")
+        fgap = it.get("fusion_gap_pct")
+        if u_pct is not None:
+            gap_s = f", gap {float(fgap):.0f}%" if fgap is not None else ""
+            metric = f"{metric} · unfused {float(u_pct):.0f}%{gap_s}"
+        fa_st = it.get("fusion_audit_status")
+        fa_badge = ""
+        if fa_st == "verified":
+            fa_badge = ' <span class="b b-done">fusion_audit</span>'
+        elif fa_st in ("failed", "missing_unfused_accounting"):
+            fa_badge = ' <span class="b b-warn">fusion_audit</span>'
         rows.append(
-            f'<tr><td>{it["name"]}</td><td>{metric}</td><td>{float(it.get("speedup", 1.0)):.2f}x</td>'
-            f'<td><span class="b {sc}">{it["status"]}</span></td><td>{it.get("reason", "")}</td></tr>'
+            f'<tr><td>{_esc(it["name"])}</td><td>{_esc(metric)}</td><td>{float(it.get("speedup", 1.0)):.2f}x</td>'
+            f'<td><span class="b {sc}">{_esc(it["status"])}</span>{fa_badge}</td><td>{_esc(it.get("reason", ""))}</td></tr>'
         )
 
     vc = "b-done" if verdict == "ALLOW_STOP" else ("b-err" if verdict == "FLOOR_INVALIDATED" else "b-open")
